@@ -1,6 +1,7 @@
 name: Sync specs submodule
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 
@@ -22,8 +23,6 @@ jobs:
   update-specs:
     runs-on: ubuntu-latest
 
-    outputs:
-      check-sha: ${{ steps.submodules.outputs['s2-specs--updated'] == 'true' && steps.pr.outputs.pull-request-head-sha || '' }}
     steps:
       - name: Checkout Repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -59,19 +58,10 @@ jobs:
 
             **Commit:** ${{ steps.submodules.outputs['s2-specs--latestCommitSha'] }}
 
-  # A PR created with GITHUB_TOKEN may have no pull_request CI run.
-  check-vectors:
-    needs: update-specs
-    if: needs.update-specs.outputs.check-sha
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ needs.update-specs.outputs.check-sha }}
-          submodules: true
-          persist-credentials: false
-      - uses: ./.github/actions/setup-blood
-      - run: blood pkg fetch
-      - run: BLOOD_NO_VERDICT_CACHE=1 blood test
+      # GITHUB_TOKEN can suppress pull_request events. Run CI on the PR branch
+      # so GitHub reports the checks on the proposed commit.
+      - name: Run CI on the update branch
+        if: steps.submodules.outputs['s2-specs--updated'] == 'true' && steps.pr.outputs.pull-request-number
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --ref specs/update-s2-specs

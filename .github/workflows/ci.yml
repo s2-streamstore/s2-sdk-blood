@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -92,14 +93,14 @@ jobs:
           blood run
           tar -czf ../hello-s2.tar.gz package.blood package.lock quickstart.blood
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
           name: hello-s2
           path: ${{ runner.temp }}/hello-s2.tar.gz
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [checks, s2-lite]
     runs-on: ubuntu-latest
     permissions:
