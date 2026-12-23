@@ -226,6 +226,9 @@ pub fn Producer.advance(mut p: Producer, now: f64, jitter: f64) fails { s2.error
     if p.deadline is .Some(deadline) && now >= deadline { p.emit(now)? }
 }
 
+/// The transport deadline excludes linger timers for later records.
+pub fn Producer.write_deadline(p: Producer) -> Option<f64> { p.session.wake_at() }
+
 pub fn Producer.wake_at(p: Producer) -> Option<f64> {
     let session = p.session.wake_at()
     if p.session.closed().is_some() { return session }

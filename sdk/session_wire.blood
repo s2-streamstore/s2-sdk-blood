@@ -208,7 +208,7 @@ pub fn sleep_until(wake: Option<f64>, budget_ms: u64) needs { std.sys.Clock } {
     }
 }
 
-pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = .None) -> SessionEvent
+pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = .None, write_deadline: Option<f64> = .None) -> SessionEvent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let buffered = w.decode_pending()
@@ -223,6 +223,15 @@ pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = 
     let id = w.id
     let polled = match move w.socket.take() {
         .Some(socket) => {
+            // poll_stream flushes queued headers, DATA and flow-control frames
+            // before reading. Give writes the attempt deadline first.
+            if write_deadline is .Some(until) {
+                let remaining = std.num.max(0.0, until - now_seconds())
+                if (try socket.flush(http.read_deadline(now, milliseconds(remaining)))).is_err() {
+                    http.H2Socket.close(move socket)
+                    return .Failure { error: w.lost(false), retry_after_ms: .None }
+                }
+            }
             let result: Option<http.H2Poll> = try socket.poll_stream(deadline)
             let credit_failed = if result is .Some(.Event(.Data { stream, bytes, .. })) && stream == id && socket.has_stream(id) {
                 (try socket.release_stream_capacity(id, bytes.len())).is_err()

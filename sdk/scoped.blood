@@ -132,10 +132,10 @@ priv fn ScopedProducer.run(writer: ScopedProducer, transport: std.sync.Mutex<s2.
     transport.with { mut wire =>
         loop {
             let now = s2.transport.now_seconds()
-            let (closed, action, wake) = writer.inner.with { mut p =>
+            let (closed, action, wake, write_deadline) = writer.inner.with { mut p =>
                 if writer.stopping() { p.abort() }
                 p.advance(now, jitter()) catch { error => p.fail_session(error) }
-                (p.closed().is_some(), p.next_action(now), p.wake_at())
+                (p.closed().is_some(), p.next_action(now), p.wake_at(), p.write_deadline())
             }
             // Selection and I/O are separate. Shutdown may have settled the
             // ticket since selection, or while send was buffering the frame.
@@ -157,7 +157,7 @@ priv fn ScopedProducer.run(writer: ScopedProducer, transport: std.sync.Mutex<s2.
                 std.sys.Clock.sleep(std.time.nanos(5_000_000))
                 continue
             }
-            let event = wire.poll(5, wake)
+            let event = wire.poll(5, wake, write_deadline)
             if writer.stopping() { writer.abort(mut wire); return }
             if !(event is .Pending) {
                 let reset = writer.inner.with { mut p =>
