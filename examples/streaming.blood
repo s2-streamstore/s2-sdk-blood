@@ -1,0 +1,106 @@
+namespace s2.examples.streaming
+
+priv fn produce(stream: s2.S2Stream)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let live = stream.producer(s2.records.BatchingConfig {})?
+    defer s2.LiveProducer.release(move live)
+
+    let first = s2.records.AppendRecord.new(b"one".to_vec(), [], .None)?
+    let second = s2.records.AppendRecord.new(b"two".to_vec(), [], .None)?
+    let now = s2.transport.now_seconds()
+    let first_ticket = live.producer.submit(first, now)
+    let second_ticket = live.producer.submit(second, now)
+    let cut = live.producer.flush(now)?
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while std.sys.Clock.now() < deadline && live.producer.flushed(cut).is_none() {
+        live.drive()?
+    }
+    let .Some(result) = live.producer.flushed(cut) else {
+        fail s2.errors.validation("streaming", "producer flush timed out")
+    }
+    if result is .Err(error) { fail error.clone() }
+    if !(live.producer.take_outcome(first_ticket) is .Some(.Ok(first_ack)) && first_ack.seq_num == 0 &&
+        live.producer.take_outcome(second_ticket) is .Some(.Ok(second_ack)) && second_ack.seq_num == 1) {
+        fail s2.errors.validation("streaming", "expected producer acknowledgments at sequence numbers 0 and 1")
+    }
+}
+
+priv fn catch_up(stream: s2.S2Stream)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let live = stream.read_session(s2.read_session.Query {
+        start: s2.numbers.ReadStart { position: .SeqNum(0) },
+        stop: s2.numbers.ReadStop {},
+    })?
+    defer s2.LiveReadSession.release(move live)
+
+    let expected: Vec<str> = ["one", "two"]
+    let next: u64 = 0
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if !live.session.start_pull(s2.read_session.until_caught_up(.Records)) {
+            fail s2.errors.validation("streaming", "could not start a catch-up pull")
+        }
+        while std.sys.Clock.now() < deadline {
+            live.drive()
+            if live.session.take_item() is .Some(item) {
+                match item {
+                    .Record(record) => {
+                        if next >= expected.len() || record.position.seq_num != next || !std.bytes.eq(record.body, expected[next]) {
+                            fail s2.errors.validation("streaming", "read session returned an unexpected record")
+                        }
+                        std.sys.Stdio.write_out("Read ${expected[next]} at sequence number $next\n") catch {
+                            _ => fail s2.errors.validation("streaming", "could not write output"),
+                        }
+                        next += 1
+                        break
+                    },
+                    .Done => {
+                        if next != expected.len() { fail s2.errors.validation("streaming", "read session ended before both records") }
+                        return
+                    },
+                    .Error(error) => fail error.clone(),
+                    .Batch(_) => fail s2.errors.validation("streaming", "expected the record view"),
+                }
+            }
+        }
+    }
+    fail s2.errors.validation("streaming", "read session timed out")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let .Some(url) = std.sys.Env.var("S2_LITE_URL") else {
+            std.sys.Stdio.eprintln("Set S2_LITE_URL to the local S2 Lite origin")
+            return 1
+        }
+        try {
+            let client = s2.S2Client.new("lite-test", s2.endpoints.Endpoints.new(url, url)?)?
+            defer {
+                client.close()
+                s2.S2Client.release(move client)
+            }
+            let name = "blood-${s2.transport.request_token()?}"
+            let _ = client.create_basin(s2.types.CreateBasinRequest { basin: name.clone() })?
+            errdefer { client.delete_basin(name) ?? () }
+            let basin = client.basin(name)?
+            defer s2.S2Basin.release(move basin)
+
+            let _ = basin.create_stream(s2.types.CreateStreamRequest { stream: "events" })?
+            errdefer { basin.delete_stream("events") ?? () }
+            let stream = basin.stream("events")?
+            defer s2.S2Stream.release(move stream)
+            produce(stream)?
+            catch_up(stream)?
+            basin.delete_stream("events")?
+            client.delete_basin(name)?
+            0
+        } catch {
+            error => { std.sys.Stdio.eprintln(error.message()); 1 },
+        }
+    }
+}
