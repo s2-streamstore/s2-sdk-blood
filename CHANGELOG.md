@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Use `stream.with_producer()` to send batches and collect acknowledgments while the caller is idle. Scope exit drains accepted records.
+
 ## [0.2.0](https://github.com/s2-streamstore/s2-sdk-blood/releases/tag/v0.2.0) (2026-12-23)
 
 - Append one record with `S2Stream.append_record()` and use the returned stream position to start a read with `Query.from_seq_num()`.

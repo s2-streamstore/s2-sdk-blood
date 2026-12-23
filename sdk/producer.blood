@@ -186,6 +186,10 @@ pub fn Producer.close(mut p: Producer, now: f64) fails { s2.errors.S2Error } {
     p.session.close()
 }
 pub fn Producer.closed(p: Producer) -> Option<Result<(), s2.errors.S2Error>> { p.session.closed() }
+pub fn Producer.fail_session(mut p: Producer, error: s2.errors.S2Error) {
+    p.session.fail_session(error)
+    p.clear_pending()
+}
 pub fn Producer.abort(mut p: Producer) {
     p.session.abort_pending(p.accumulator.count() != 0)
     p.clear_pending()

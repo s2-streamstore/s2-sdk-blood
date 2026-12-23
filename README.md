@@ -106,19 +106,27 @@ pub fn main() fails { s2.errors.S2Error } {
 
 ## Streaming
 
-A producer batches records. `submit` waits for capacity and returns a ticket.
-`flush` sends the partial batch and waits for all accepted records. Collect
-each ticket once with `wait`, in any order, to get its sequence number and
-release the stored result. For batches you build yourself, use
-`stream.append_session()` with the same `submit` and `wait` pattern.
+Use `stream.with_producer()` to batch writes while your code does other work.
+Provide `std.tasks.Tasks = std.tasks.PoolTasks` alongside `std.sys.Host`.
+The worker sends batches when full or when linger expires. It processes
+acknowledgments and frees capacity even while the caller is idle.
 
 ```blood
-let producer = stream.producer()?
-defer s2.LiveProducer.release(move producer)
-let ticket = producer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
-producer.flush()?
-let ack = producer.wait(ticket)?
+let ack = stream.with_producer() { producer =>
+    let ticket = producer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
+    producer.wait(ticket)?
+}?
 ```
+
+`submit` waits for capacity. Collect each ticket once with `wait`, in any
+order, to release its stored result. Use `flush()` to send the partial batch
+and wait for all records accepted so far. Leaving the scope drains accepted
+writes, including when the callback fails. The callback error takes precedence
+over a drain error. Cancellation and client shutdown abort pending work.
+
+For manual control, `stream.producer()` and `stream.append_session()` make
+progress during calls to `drive()`, `wait()`, or `flush()`. Release these
+handles explicitly.
 
 `next_record()` and `next_batch()` block for data and share a cursor. Pass
 `.UntilCaughtUp` to stop at the observed tail. You can then follow new writes
@@ -135,7 +143,7 @@ while reader.next_record(.UntilCaughtUp)? is .Some(record) {
 let next = reader.next_record()?
 ```
 
-Sessions perform I/O during calls. For integration with an event loop, use
+For integration with an event loop, use
 `drive()` and the underlying state machine. Finish a manual pull and collect
 its item before switching to a blocking read. See the
 [streaming example](examples/streaming.blood) for a runnable program.
@@ -195,8 +203,8 @@ sessions. It runs when `S2_ACCOUNT_ENDPOINT` is set and `S2_ACCESS_TOKEN` is
 
 - Blood 0.0.19 is pre-alpha; its TLS and cryptography are unaudited. Do not use
   this transport in production.
-- Producers need the caller to drive I/O. After submitting records, call
-  `flush()`, wait on a ticket, or keep calling `drive()` to make progress.
+- `with_producer` starts a parked task on scope entry. The first request
+  opens when a batch is ready. A blocked connection attempt can delay scope exit.
 - Streaming opens an HTTP/2 connection per attempt rather than using a
   client-owned pool.
 - `client.close()` sets a shared shutdown flag. It rejects new operations but
