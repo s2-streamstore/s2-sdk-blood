@@ -27,7 +27,7 @@ pub fn request(config: s2.endpoints.ClientConfig, route: Route, method: http.Met
     req.max_response_bytes = MAX_RESPONSE_BYTES
     try {
         req.headers.append("authorization", config.authorization())?
-        req.headers.append("user-agent", "s2-sdk-blood/0.1.0")?
+        req.headers.append("user-agent", "s2-sdk-blood/${s2.VERSION}")?
         req.headers.append("s2-attempt", "$attempt")?
         req.headers.append("accept-encoding", encoding(settings.compression))?
         if route.basin is .Some(value) { req.headers.append("s2-basin", value)? }

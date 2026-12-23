@@ -24,8 +24,9 @@ AI-generated changes before submitting. Document user-facing changes in
 
 ## Cutting a release
 
-Update the version in `sdk/package.blood` and the matching `vX.Y.Z` tag in
-`starter/package.blood` together. Move the unreleased changelog entries under the new version.
+Update the version in `sdk/package.blood`, the `s2.VERSION` constant in
+`sdk/lib.blood`, and the matching `vX.Y.Z` tag in `starter/package.blood`
+together. Move the unreleased changelog entries under the new version.
 Once the change passes CI and lands on
 `main`, tag the tested commit and push the tag (for example,
 `git tag vX.Y.Z <commit>` and `git push origin vX.Y.Z`).
