@@ -10,6 +10,16 @@ pub fn Query.from_seq_num(seq_num: u64, stop: s2.numbers.ReadStop = s2.numbers.R
     Query { start: .{ position: .SeqNum(seq_num) }, stop }
 }
 
+/// Start at the first record at or after a timestamp in milliseconds.
+pub fn Query.from_timestamp(timestamp: u64, stop: s2.numbers.ReadStop = s2.numbers.ReadStop {}) -> Query {
+    Query { start: .{ position: .Timestamp(timestamp) }, stop }
+}
+
+/// Follow new records, optionally starting a number of records before the tail.
+pub fn Query.from_tail(offset: u64 = 0, stop: s2.numbers.ReadStop = s2.numbers.ReadStop {}) -> Query {
+    Query { start: .{ position: .TailOffset(offset) }, stop }
+}
+
 pub fn Query.validate(q: Query) fails { s2.errors.S2Error } { q.stop.validate()? }
 
 priv fn add_parameter(mut path: str, key: str, value: str) {
@@ -41,6 +51,8 @@ pub enum View { Records, Batches }
 pub struct Pull {
     pub view: View = .Records,
     pub catch_up: bool = false,
+    /// Return a heartbeat as an empty Batch with a tail. Catch-up pulls still stop at the tail.
+    pub include_heartbeats: bool = false,
 }
 
 pub fn until_caught_up(view: View) -> Pull { Pull { view, catch_up: true } }
@@ -306,6 +318,9 @@ pub fn ReadSession.receive(mut s: ReadSession, request: u64, move batch: s2.prot
         s.timestamp = .Some(tail.timestamp)
         s.state.is_caught_up = true
         if s.idle_since.is_none() { s.idle_since = .Some(now) }
+        if s.pull is .Some(pull) && pull.include_heartbeats && !pull.catch_up {
+            s.yield_item(.Batch(move batch))
+        }
     } else {
         s.idle_since = .Some(now)
         s.fetched = true

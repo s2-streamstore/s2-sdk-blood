@@ -218,7 +218,7 @@ priv fn follow_after_catch_up(stream: s2.S2Stream)
 {
     let reader = stream.read_session(s2.read_session.Query.from_seq_num(4))?
     defer s2.LiveReadSession.release(move reader)
-    require(reader.next_record()? is .Some(first) && first.position.seq_num == 4, "first record")?
+    require(reader.next_event()? is .Some(.Record(first)) && first.position.seq_num == 4, "first record event")?
     require(reader.next_batch(.UntilCaughtUp)? is .Some(rest) && rest.records.len() == 1 &&
         rest.records[0].position.seq_num == 5, "batch after first record")?
     require(reader.next_record(.UntilCaughtUp)?.is_none(), "caught up record view")?
@@ -232,6 +232,8 @@ priv fn follow_after_catch_up(stream: s2.S2Stream)
     require(writer.wait(a)?.start is .Some(first) && first.seq_num == 6, "first ticket")?
     require((try writer.wait(a)).is_err(), "ticket was already collected")?
     require(reader.next_record()? is .Some(next) && next.position.seq_num == 6, "follow after catch-up")?
+    reader.close()
+    require(!reader.state().is_open && (try reader.next_batch_event()) is .Err(.SessionClosedError { .. }), "closed reader")?
 
     let producer = stream.producer(.{ max_batch_bytes: 16, fencing_token: .Some("lite-fence") })?
     defer s2.LiveProducer.release(move producer)

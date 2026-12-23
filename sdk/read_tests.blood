@@ -280,3 +280,62 @@ test "read retries resume rounded wait and continue with full wait after catchin
     assert s.take_item() is .Some(.Error(.AbortedError { .. }))
     assert s.next_action(4.0) is .Some(.Reset(3))
 }
+
+// spec: r1 R1, R2, R5, R6d, R7a, R10a, R10c, T6a
+test "heartbeat advice resumes from the observed tail without spending either limit" {
+    let query = s2.read_session.Query.from_timestamp(42, .{ count: .Some(1), bytes: .Some(8) })
+    let path = "/read"
+    query.append_to(mut path)
+    assert path == "/read?timestamp=42&count=1&bytes=8"
+    let session = s2.read_session.ReadSession.new(query, .{}, .{ operation: "read" })?
+    assert session.next_action(0.0).is_none()
+    assert session.start_pull(.{ include_heartbeats: true })
+    assert session.next_action(0.0) is .Some(.Open { request: 1, .. })
+    session.establish(1)
+    assert session.next_action(0.0) is .Some(.Read(1))
+    let tail = s2.StreamPosition { seq_num: 5, timestamp: 42 }
+    assert session.receive(1, .{ records: [], tail: .Some(tail) }, true, 0.0)
+    assert session.is_caught_up() && session.next_seq_num() == .Some(5)
+    assert session.take_item() is .Some(.Batch(batch)) && batch.records.is_empty()
+    assert session.next_action(0.0) is .Some(.Retire(1))
+    assert session.next_action(0.0) is .Some(.Reset(1))
+    assert session.next_action(0.0).is_none()
+    assert session.start_pull(.{})
+    assert session.next_action(0.0) is .Some(.Open { request: 2, query: resumed, new_connection: true, .. }) &&
+        resumed.start.position is .SeqNum(5) && resumed.stop.count == .Some(1) && resumed.stop.bytes == .Some(8)
+}
+
+// spec: r1 C12, R1, R5, R7d, R9b, R9d
+test "early reader shutdown preserves the first reason in every view" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        let client = s2.S2Client.new("ignored")?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let query = s2.read_session.Query.from_tail(2)
+        let path = "/read"
+        query.append_to(mut path)
+        assert path == "/read?tail_offset=2"
+        let closed = stream.read_session(query)?
+        defer s2.LiveReadSession.release(move closed)
+        let aborted = stream.read_session(query)?
+        defer s2.LiveReadSession.release(move aborted)
+        let parked = stream.read_session(s2.read_session.Query.from_tail())?
+        defer s2.LiveReadSession.release(move parked)
+        closed.close()
+        closed.abort()
+        aborted.abort()
+        aborted.close()
+        client.close()
+        assert !closed.state().is_open && !aborted.state().is_open && !parked.state().is_open
+        assert (try closed.next_record()) is .Err(.SessionClosedError { .. })
+        assert (try closed.next_batch_event()) is .Err(.SessionClosedError { .. })
+        assert (try aborted.next_event()) is .Err(.AbortedError { .. })
+        assert (try aborted.next_batch()) is .Err(.AbortedError { .. })
+        parked.close()
+        assert (try parked.next_event()) is .Err(error) && error is .AbortedError { .. } && error.has_no_side_effects()
+        assert (try parked.next_record()) is .Err(.AbortedError { .. })
+    }
+}

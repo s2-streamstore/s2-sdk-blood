@@ -81,12 +81,40 @@ priv fn require_accepted(status: s2.append_session.Submission) fails { s2.errors
 @derive(Copy)
 pub enum ReadMode { Follow, UntilCaughtUp }
 
-priv fn LiveReadSession.pull(mut live: LiveReadSession, view: s2.read_session.View, catch_up: bool) -> s2.read_session.Item
+/// A record or a heartbeat reporting the current tail.
+pub enum ReadEvent { Record(s2.records.SequencedRecord), Heartbeat(StreamPosition) }
+
+/// A non-empty batch or a heartbeat reporting the current tail.
+pub enum ReadBatchEvent { Batch(s2.proto.ReadBatch), Heartbeat(StreamPosition) }
+
+/// Inspect the cursor and last observed tail without pulling from the network.
+pub fn LiveReadSession.state(live: LiveReadSession) -> s2.read_session.State {
+    let state = live.session.state()
+    if live.wire.client_is_closed() { state.is_open = false }
+    state
+}
+
+/// Stop reading and discard unread records. Later reads fail with SessionClosedError.
+pub fn LiveReadSession.close(mut live: LiveReadSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if live.wire.client_is_closed() { live.session.client_closed() }
+    live.session.close()
+    live.reading = false
+    live.wire.reset()
+}
+
+/// Abort an open read. Later reads report the same AbortedError.
+pub fn LiveReadSession.abort(mut live: LiveReadSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    live.session.abort()
+    live.reading = false
+    live.wire.reset()
+}
+
+priv fn LiveReadSession.pull(mut live: LiveReadSession, pull: s2.read_session.Pull) -> s2.read_session.Item
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
     if live.wire.client_is_closed() { live.drive() }
-    if !live.session.start_pull(.{ view, catch_up }) {
+    if !live.session.start_pull(pull) {
         fail s2.errors.validation("read", "another pull is pending or has an uncollected result")
     }
     loop {
@@ -104,7 +132,7 @@ pub fn LiveReadSession.next_record(mut live: LiveReadSession, mode: ReadMode = .
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    let item = live.pull(.Records, mode is .UntilCaughtUp)?
+    let item = live.pull(.{ catch_up: mode is .UntilCaughtUp })?
     if item is .Record(record) { return .Some(move record) }
     .None
 }
@@ -114,7 +142,35 @@ pub fn LiveReadSession.next_batch(mut live: LiveReadSession, mode: ReadMode = .F
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    let item = live.pull(.Batches, mode is .UntilCaughtUp)?
+    let item = live.pull(.{ view: .Batches, catch_up: mode is .UntilCaughtUp })?
     if item is .Batch(batch) { return .Some(move batch) }
     .None
+}
+
+/// Like next_record, also returning each heartbeat. A record carrying a tail emits only the record.
+pub fn LiveReadSession.next_event(mut live: LiveReadSession) -> Option<ReadEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let item = live.pull(.{ include_heartbeats: true })?
+    match move item {
+        .Record(record) => .Some(.Record(move record)),
+        .Batch(batch) => if batch.tail is .Some(tail) { .Some(.Heartbeat(tail)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Like next_batch, also returning each heartbeat. All read methods share the same cursor.
+pub fn LiveReadSession.next_batch_event(mut live: LiveReadSession) -> Option<ReadBatchEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let item = live.pull(.{ view: .Batches, include_heartbeats: true })?
+    match move item {
+        .Batch(batch) => {
+            if batch.records.is_empty() && batch.tail is .Some(tail) { return .Some(.Heartbeat(tail)) }
+            .Some(.Batch(move batch))
+        },
+        _ => .None,
+    }
 }

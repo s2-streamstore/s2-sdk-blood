@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Observe read heartbeats with `next_event()` and `next_batch_event()`. Switch between events, records, and batches on one cursor. Inspect `state()` or end a live read with `close()` or `abort()`.
+- Start a read with `Query.from_timestamp()` or `Query.from_tail()`.
 - Use `stream.with_producer()` to send batches and collect acknowledgments while the caller is idle. Scope exit drains accepted records.
 
 ## [0.2.0](https://github.com/s2-streamstore/s2-sdk-blood/releases/tag/v0.2.0) (2026-12-23)
