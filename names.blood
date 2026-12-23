@@ -1,0 +1,22 @@
+namespace s2.names
+
+priv fn is_alphanumeric(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+pub struct BasinName { priv value: str }
+
+pub fn BasinName.new(name: str) -> BasinName fails { s2.errors.S2Error } {
+    let len = name.len()
+    if len < 8 || len > 48 || !is_alphanumeric(name.byte(0)) || !is_alphanumeric(name.byte(len - 1)) {
+        fail s2.errors.validation("validate basin name", "expected 8 to 48 lowercase ASCII letters, digits, or interior hyphens")
+    }
+    for b in std.bytes.of_str(name) {
+        if !is_alphanumeric(b) && b != '-' {
+            fail s2.errors.validation("validate basin name", "expected lowercase ASCII letters, digits, or interior hyphens")
+        }
+    }
+    BasinName { value: name.clone() }
+}
+
+pub fn BasinName.as_str(name: BasinName) -> view str from { name } { name.value }

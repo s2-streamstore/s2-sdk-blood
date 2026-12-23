@@ -1,0 +1,174 @@
+namespace s2.batching
+
+pub enum Push { Added, Full }
+
+pub struct BatchAccumulator {
+    priv config: s2.records.BatchingConfig,
+    priv records: Vec<s2.records.AppendRecord>,
+    priv bytes: u64,
+    priv next_seq_num: Option<u64>,
+}
+
+pub fn BatchAccumulator.new(config: s2.records.BatchingConfig) -> BatchAccumulator fails { s2.errors.S2Error } {
+    config.validate()?
+    BatchAccumulator { config: config.clone(), records: [], bytes: 0, next_seq_num: config.match_seq_num }
+}
+
+pub fn BatchAccumulator.count(acc: BatchAccumulator) -> u64 { acc.records.len() }
+pub fn BatchAccumulator.metered_bytes(acc: BatchAccumulator) -> u64 { acc.bytes }
+pub fn BatchAccumulator.is_full(acc: BatchAccumulator) -> bool {
+    acc.count() == acc.config.max_batch_records || acc.config.max_batch_bytes - acc.bytes < s2.records.MIN_RECORD_BYTES
+}
+
+pub fn BatchAccumulator.clear(mut acc: BatchAccumulator) {
+    acc.records.clear()
+    acc.bytes = 0
+}
+
+pub fn BatchAccumulator.push(mut acc: BatchAccumulator, record: s2.records.AppendRecord) -> Push fails { s2.errors.S2Error } {
+    acc.config.validate_record(record)?
+    let bytes = record.metered_bytes()
+    if acc.count() == acc.config.max_batch_records || bytes > acc.config.max_batch_bytes - acc.bytes { return .Full }
+    if acc.next_seq_num is .Some(seq) {
+        if seq > std.u64.MAX - acc.count() - 1 {
+            fail s2.errors.validation("batch record", "match_seq_num plus record count overflows")
+        }
+    }
+    acc.records.push(record.clone())
+    acc.bytes += bytes
+    .Added
+}
+
+pub fn BatchAccumulator.take(mut acc: BatchAccumulator) -> Option<s2.records.AppendBatch> fails { s2.errors.S2Error } {
+    let count = acc.count()
+    if count == 0 { return .None }
+    let batch = s2.records.AppendBatch.new(acc.records.clone(), acc.next_seq_num, acc.config.fencing_token)?
+    if acc.next_seq_num is .Some(seq) { acc.next_seq_num = .Some(seq + count) }
+    acc.clear()
+    .Some(batch)
+}
+
+pub enum Input {
+    Record(s2.records.AppendRecord),
+    End,
+    Error(s2.errors.S2Error),
+}
+
+pub struct Batcher {
+    priv accumulator: BatchAccumulator,
+    priv linger: Option<f64>,
+    priv deadline: Option<f64>,
+    priv held: Option<s2.records.AppendRecord>,
+    priv ready: Option<s2.records.AppendBatch>,
+    priv paused: bool,
+    priv stopped: bool,
+    priv failure: Option<s2.errors.S2Error>,
+}
+
+pub fn Batcher.new(config: s2.records.BatchingConfig) -> Batcher fails { s2.errors.S2Error } {
+    new_batcher(config, .Some(config.linger))?
+}
+
+priv fn new_batcher(config: s2.records.BatchingConfig, linger: Option<f64>) -> Batcher fails { s2.errors.S2Error } {
+    Batcher { accumulator: BatchAccumulator.new(config)?, linger, deadline: .None, held: .None, ready: .None, paused: false, stopped: false, failure: .None }
+}
+
+pub fn Batcher.wants_input(batcher: Batcher) -> bool {
+    !batcher.stopped && !batcher.paused && batcher.ready.is_none() && batcher.held.is_none()
+}
+
+pub fn Batcher.deadline(batcher: Batcher) -> Option<f64> { batcher.deadline }
+
+pub fn Batcher.stop(mut batcher: Batcher) {
+    batcher.stopped = true
+    batcher.deadline = .None
+    batcher.held = .None
+    batcher.ready = .None
+    batcher.accumulator.clear()
+}
+
+priv fn Batcher.emit(mut batcher: Batcher) fails { s2.errors.S2Error } {
+    batcher.ready = batcher.accumulator.take()?
+    batcher.deadline = .None
+}
+
+pub fn Batcher.advance(mut batcher: Batcher, now: f64) fails { s2.errors.S2Error } {
+    if batcher.deadline is .Some(deadline) {
+        if now >= deadline { batcher.emit()? }
+    }
+}
+
+pub fn Batcher.offer(mut batcher: Batcher, input: Input, now: f64) -> bool fails { s2.errors.S2Error } {
+    batcher.advance(now)?
+    if !batcher.wants_input() { return false }
+    match input {
+        .End => {
+            batcher.emit()?
+            batcher.stopped = true
+        },
+        .Error(error) => {
+            batcher.stop()
+            batcher.failure = .Some(error.clone())
+        },
+        .Record(record) => {
+            let first = batcher.accumulator.count() == 0
+            let added = try batcher.accumulator.push(record)
+            match added {
+                .Ok(.Full) => {
+                    batcher.emit()?
+                    batcher.held = .Some(record.clone())
+                },
+                .Ok(.Added) => {
+                    if first && batcher.linger is .Some(linger) { batcher.deadline = .Some(now + linger) }
+                    if batcher.accumulator.is_full() { batcher.emit()? }
+                    else { batcher.advance(now)? }
+                },
+                .Err(error) => {
+                    batcher.stop()
+                    batcher.failure = .Some(error.clone())
+                },
+            }
+        },
+    }
+    true
+}
+
+pub fn Batcher.request(mut batcher: Batcher, now: f64) fails { s2.errors.S2Error } {
+    batcher.paused = false
+    if batcher.failure is .Some(error) { fail error.clone() }
+    if batcher.ready.is_none() && batcher.held is .Some(record) {
+        let next = record.clone()
+        batcher.held = .None
+        let _ = batcher.offer(.Record(next), now)?
+        if batcher.failure is .Some(error) { fail error.clone() }
+    }
+}
+
+pub fn Batcher.next(mut batcher: Batcher, now: f64) -> Option<s2.records.AppendBatch> fails { s2.errors.S2Error } {
+    batcher.request(now)?
+    batcher.advance(now)?
+    let result = batcher.ready.clone()
+    batcher.ready = .None
+    if result.is_some() { batcher.paused = true }
+    result
+}
+
+pub fn Batcher.is_finished(batcher: Batcher) -> bool { batcher.stopped && batcher.ready.is_none() }
+
+pub struct BatchSplitter {
+    priv batcher: Batcher,
+}
+
+pub fn BatchSplitter.new(config: s2.records.BatchingConfig) -> BatchSplitter fails { s2.errors.S2Error } {
+    BatchSplitter { batcher: new_batcher(config, .None)? }
+}
+
+pub fn BatchSplitter.offer(mut splitter: BatchSplitter, input: Input) -> bool fails { s2.errors.S2Error } {
+    splitter.batcher.offer(input, 0.0)?
+}
+
+pub fn BatchSplitter.next(mut splitter: BatchSplitter) -> Option<s2.records.AppendBatch> fails { s2.errors.S2Error } {
+    splitter.batcher.next(0.0)?
+}
+
+pub fn BatchSplitter.is_finished(splitter: BatchSplitter) -> bool { splitter.batcher.is_finished() }

@@ -1,0 +1,141 @@
+namespace s2.s2s
+
+pub const MAX_FRAME_BYTES: u64 = 2_621_440
+pub const MAX_PAYLOAD_BYTES: u64 = MAX_FRAME_BYTES - 1
+pub const MIN_COMPRESS_BYTES: u64 = 1024
+
+pub struct Message {
+    pub payload: Vec<u8>,
+    pub reconnect_advised: bool,
+}
+
+pub enum End { Clean, Error(s2.errors.S2Error) }
+
+priv fn frame(payload: [u8], flags: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4 + payload.len)
+    out.push_u24_be((1 + payload.len).to_u32())
+    out.push_byte(flags)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode(payload: [u8], compression: s2.retry.Compression, reconnect_advised: bool) -> Vec<u8> fails { s2.errors.S2Error } {
+    if payload.len > MAX_PAYLOAD_BYTES {
+        fail s2.errors.validation("encode s2s frame", "payload exceeds the framing limit")
+    }
+    let flags: u8 = if reconnect_advised { 16 } else { 0 }
+    if payload.len >= MIN_COMPRESS_BYTES {
+        match compression {
+            .None => (),
+            .Zstd => {
+                let compressed = std.compress.zstd.compress(payload)
+                if compressed.len() <= MAX_PAYLOAD_BYTES { return frame(compressed, flags | 32) }
+            },
+            .Gzip => {
+                let compressed = std.compress.gzip.compress(payload)
+                if compressed.len() <= MAX_PAYLOAD_BYTES { return frame(compressed, flags | 64) }
+            },
+        }
+    }
+    frame(payload, flags)
+}
+
+pub struct Decoder {
+    priv context: s2.errors.Context,
+    priv compression: s2.retry.Compression,
+    priv pending: std.bytes.Bytes,
+    priv length: u64,
+    priv end: Option<End>,
+}
+
+pub fn Decoder.new(context: s2.errors.Context, compression: s2.retry.Compression) -> Decoder {
+    Decoder { context: context.clone(), compression: compression.clone(), pending: std.bytes.Bytes.new(), length: 0, end: .None }
+}
+
+pub fn Decoder.ending(decoder: Decoder) -> Option<End> { decoder.end.clone() }
+
+pub fn Decoder.finish(mut decoder: Decoder) -> End {
+    if decoder.end is .Some(end) { return end.clone() }
+    let end = if decoder.pending.is_empty() && decoder.length == 0 {
+        End.Clean
+    } else {
+        End.Error(.ConnectionLostError { context: decoder.context.clone(), unprocessed: false, message: "truncated s2s frame" })
+    }
+    decoder.end = .Some(end.clone())
+    end
+}
+
+priv fn protocol(context: s2.errors.Context, message: str) -> s2.errors.S2Error {
+    .ProtocolError { context: context.clone(), message: message.clone() }
+}
+
+priv fn decompress(context: s2.errors.Context, compression: s2.retry.Compression, flags: u8, payload: [u8]) -> Vec<u8> fails { s2.errors.S2Error } {
+    match (flags & 96, compression) {
+        (0, _) => {
+            let out = std.bytes.Bytes.with_capacity(payload.len)
+            out.push_bytes(payload)
+            std.bytes.Bytes.into_vec(move out)
+        },
+        (32, .Zstd) => std.compress.zstd.decompress(payload, MAX_PAYLOAD_BYTES) catch {
+            _ => fail protocol(context, "invalid or oversized zstd s2s payload")
+        },
+        (64, .Gzip) => std.compress.gzip.decompress(payload, MAX_PAYLOAD_BYTES) catch {
+            _ => fail protocol(context, "invalid or oversized gzip s2s payload")
+        },
+        _ => fail protocol(context, "unexpected s2s compression"),
+    }
+}
+
+priv fn terminal(context: s2.errors.Context, payload: [u8]) -> s2.errors.S2Error {
+    if payload.len < 2 { return protocol(context, "missing s2s terminal status") }
+    let status = payload[0].to_u16() * 256 + payload[1].to_u16()
+    s2.errors.from_terminal_status(context, status, payload[2..])
+}
+
+pub fn Decoder.next(mut decoder: Decoder, input: [u8], mut offset: u64) -> Option<Message> {
+    while offset < input.len && decoder.end.is_none() {
+        if decoder.length == 0 {
+            let count = std.num.min(3 - decoder.pending.len(), input.len - offset)
+            decoder.pending.push_bytes(input[offset..offset + count])
+            offset += count
+            if decoder.pending.len() < 3 { break }
+            let n = decoder.pending.byte(0).to_u64() * 65536 +
+                decoder.pending.byte(1).to_u64() * 256 + decoder.pending.byte(2).to_u64()
+            decoder.pending.clear()
+            if n == 0 || n > MAX_FRAME_BYTES {
+                decoder.end = .Some(.Error(protocol(decoder.context, "invalid s2s frame length")))
+                break
+            }
+            decoder.length = n
+        }
+        let count = std.num.min(decoder.length - decoder.pending.len(), input.len - offset)
+        decoder.pending.push_bytes(input[offset..offset + count])
+        offset += count
+        if decoder.pending.len() < decoder.length { break }
+        let flags = decoder.pending.byte(0)
+        let payload = decoder.pending.view_range(1, decoder.length)
+        if (flags & 128) != 0 {
+            decoder.end = .Some(.Error(terminal(decoder.context, payload)))
+        } else {
+            let result = try decompress(decoder.context, decoder.compression, flags, payload)
+            match result {
+                .Ok(decoded) => {
+                    decoder.pending.clear()
+                    decoder.length = 0
+                    return .Some(Message { payload: decoded.clone(), reconnect_advised: (flags & 16) != 0 })
+                },
+                .Err(error) => decoder.end = .Some(.Error(error)),
+            }
+        }
+        decoder.pending.clear()
+        decoder.length = 0
+    }
+    .None
+}
+
+pub fn Decoder.push(mut decoder: Decoder, input: [u8]) -> Vec<Message> {
+    let messages: Vec<Message> = []
+    let offset: u64 = 0
+    while decoder.next(input, mut offset) is .Some(message) { messages.push(message.clone()) }
+    messages
+}

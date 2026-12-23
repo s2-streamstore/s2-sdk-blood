@@ -1,0 +1,97 @@
+namespace s2.s2s_tests
+
+priv fn check_messages(messages: [s2.s2s.Message], mut expected: std.json.Cursor, name: str) fails { std.json.Bad, std.NotFound } {
+    for actual in messages {
+        let .Some(want) = expected.next_elem()? else { fail std.NotFound {} }
+        assert (name.clone(), actual.reconnect_advised) == (name.clone(), want.field("reconnect_advised")?.as_bool()?)
+        if want.opt_str("payload_hex")? is .Some(hex) {
+            assert (name.clone(), std.enc.hex_str(actual.payload)) == (name.clone(), hex)
+        } else {
+            assert (name.clone(), actual.payload.len()) == (name.clone(), want.field("payload_len")?.as_u64()?)
+            assert (name.clone(), std.enc.hex_32(std.crypto.sha256(actual.payload))) == (name.clone(), want.field("payload_sha256")?.as_str()?)
+        }
+    }
+}
+
+test "s2s-frames.json" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("/home/ubuntu/repos/s2-specs/sdk/vectors/s2s-frames.json")?
+        let cases = std.json.Cursor.new(data).field("cases")?
+        let count: u64 = 0
+        while cases.next_elem()? is .Some(case_) {
+            let name = case_.field("name")?.as_str()?
+            let compression: s2.retry.Compression = if name.starts_with("gzip") { .Gzip } else if name.starts_with("zstd") { .Zstd } else { .None }
+            let decoder = s2.s2s.Decoder.new(s2.errors.Context { operation: "read", read_only: true }, compression)
+            let expect = case_.field("expect")?
+            let messages = expect.field("messages")?
+            let chunks = case_.field("bytes")?
+            while chunks.next_elem()? is .Some(chunk) {
+                let bytes = if chunk.opt_str("hex")? is .Some(hex) {
+                    std.enc.hex_decode_vec(hex)?
+                } else {
+                    std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(chunk.field("zeros")?.as_u64()?))
+                }
+                let offset: u64 = 0
+                while offset < bytes.len() {
+                    let size = if offset < 4 { 1 } else { 4093 }
+                    let end = std.num.min(offset + size, bytes.len())
+                    let decoded = decoder.push(bytes[offset..end])
+                    check_messages(decoded, mut messages, name)?
+                    offset = end
+                }
+            }
+            assert messages.next_elem()?.is_none()
+            let end = expect.field("end")?
+            let kind = end.field("type")?.as_str()?
+            match decoder.finish() {
+                .Clean => assert (name.clone(), "clean") == (name.clone(), kind),
+                .Error(error) => {
+                    assert (name.clone(), error.kind()) == (name.clone(), kind)
+                    if error.server_error() is .Some(server) {
+                        assert server.status.to_u64() == end.field("status")?.as_u64()?
+                        assert server.code == end.opt_str("code")?
+                        assert server.message == end.field("message")?.as_str()?
+                    }
+                },
+            }
+            count += 1
+        }
+        std.sys.Stdio.write_out("s2s-frames.json: $count passed, 0 skipped\n")?
+    }
+}
+
+test "frame encoder writes prefixes and only compresses large payloads" {
+    let short = s2.s2s.encode([1u8, 2, 3], .Gzip, true)?
+    assert std.enc.hex_str(short) == "00000410010203"
+    let empty = s2.s2s.encode([], .Zstd, false)?
+    assert std.enc.hex_str(empty) == "00000100"
+    let payload = std.bytes.Bytes.zeroed(s2.s2s.MIN_COMPRESS_BYTES)
+    let context = s2.errors.Context { operation: "read" }
+    for (compression, flag) in [(s2.retry.Compression.Zstd, 32u8), (.Gzip, 64u8), (.None, 0u8)] {
+        let wire = s2.s2s.encode(payload.view_of(), compression, false)?
+        assert wire[3] == flag
+        let decoder = s2.s2s.Decoder.new(context, compression)
+        let messages = decoder.push(wire)
+        assert messages.len() == 1
+        assert messages[0].payload.len() == payload.len()
+        assert std.enc.hex_32(std.crypto.sha256(messages[0].payload)) == std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+        assert decoder.finish() is .Clean
+    }
+    let unsupported = s2.s2s.encode(payload.view_of(), .Zstd, false)?
+    let decoder = s2.s2s.Decoder.new(context, .Gzip)
+    assert decoder.push(unsupported).is_empty()
+    let .Error(error) = decoder.finish() else { assert false; return }
+    assert error.kind() == "ProtocolError"
+    let too_large = std.bytes.Bytes.zeroed(s2.s2s.MAX_FRAME_BYTES)
+    assert (try s2.s2s.encode(too_large.view_of(), .None, false)).is_err()
+}
+
+test "incompressible payload at the limit falls back to an uncompressed frame" {
+    let payload = std.rand.stream_bytes(42, s2.s2s.MAX_PAYLOAD_BYTES)
+    for compression in [s2.retry.Compression.Gzip, .Zstd] {
+        let wire = s2.s2s.encode(payload, compression, true)?
+        assert wire.len() == s2.s2s.MAX_FRAME_BYTES + 3
+        assert std.bytes.eq(wire[0..4], [40u8, 0, 0, 16])
+        assert std.bytes.eq(wire[4..], payload)
+    }
+}

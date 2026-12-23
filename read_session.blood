@@ -1,0 +1,357 @@
+namespace s2.read_session
+
+pub struct Query {
+    pub start: s2.numbers.ReadStart,
+    pub stop: s2.numbers.ReadStop,
+}
+
+pub fn Query.validate(q: Query) fails { s2.errors.S2Error } { q.stop.validate()? }
+
+priv fn add_parameter(mut path: str, key: str, value: str) {
+    let result = ""
+    std.url.push_with_query(mut result, path, key, value)
+    path = result
+}
+
+pub fn Query.append_to(q: Query, mut path: str) {
+    match q.start.position {
+        .SeqNum(n) => add_parameter(mut path, "seq_num", "$n"),
+        .Timestamp(n) => add_parameter(mut path, "timestamp", "$n"),
+        .TailOffset(n) => if n != 0 { add_parameter(mut path, "tail_offset", "$n") },
+    }
+    if q.start.clamp is .Some(clamp) {
+        add_parameter(mut path, "clamp", if clamp { "true" } else { "false" })
+    }
+    if q.stop.count is .Some(n) { add_parameter(mut path, "count", "$n") }
+    if q.stop.bytes is .Some(n) { add_parameter(mut path, "bytes", "$n") }
+    if q.stop.until is .Some(n) { add_parameter(mut path, "until", "$n") }
+    if q.stop.wait is .Some(n) { add_parameter(mut path, "wait", "$n") }
+}
+
+pub enum RetryPolicy { Budgeted, Unbounded }
+pub enum View { Records, Batches }
+pub struct Pull {
+    pub view: View = .Records,
+    pub catch_up: bool = false,
+}
+
+pub fn until_caught_up(view: View) -> Pull { Pull { view: view.clone(), catch_up: true } }
+
+pub enum Item {
+    Record(s2.records.SequencedRecord),
+    Batch(s2.proto.ReadBatch),
+    Done,
+    Error(s2.errors.S2Error),
+}
+
+pub enum Action {
+    Open { request: u64, attempt: u64, new_connection: bool, query: Query },
+    Read(u64),
+    PauseRead(u64),
+    Reset(u64),
+    Retire(u64),
+}
+
+pub struct Config {
+    pub connection_timeout: f64 = 3.0,
+    pub request_timeout: f64 = 5.0,
+    pub retry: s2.retry.RetryConfig = s2.retry.RetryConfig {},
+    pub retry_policy: RetryPolicy = .Budgeted,
+}
+
+pub struct State {
+    pub next_seq_num: Option<u64>,
+    pub last_observed_tail: Option<s2.StreamPosition>,
+    pub is_caught_up: bool,
+    pub is_open: bool,
+}
+
+priv enum Phase { Idle, Connecting, Opening, Streaming }
+
+pub struct ReadSession {
+    priv initial: Query,
+    priv remaining: s2.numbers.ReadStop,
+    priv config: Config,
+    priv context: s2.errors.Context,
+    priv state: State,
+    priv resolved: bool = false,
+    priv timestamp: Option<u64> = .None,
+    priv batch: Option<s2.proto.ReadBatch> = .None,
+    priv delivered: u64 = 0,
+    priv exhausted: bool = false,
+    priv failure: Option<s2.errors.S2Error> = .None,
+    priv pull: Option<Pull> = .None,
+    priv item: Option<Item> = .None,
+    priv request: u64 = 0,
+    priv attempt: u64 = 1,
+    priv phase: Phase = .Idle,
+    priv read_issued: bool = false,
+    priv progress: bool = false,
+    priv next_open: f64 = 0.0,
+    priv fresh: bool = false,
+    priv deadline: Option<f64> = .None,
+    priv advice_at: Option<f64> = .None,
+    priv idle_since: Option<f64> = .None,
+    priv fetched: bool = false,
+    priv sent_wait: Option<u64> = .None,
+    priv actions: Vec<Action> = [],
+}
+
+pub fn ReadSession.new(query: Query, config: Config, context: s2.errors.Context) -> ReadSession fails { s2.errors.S2Error } {
+    query.validate()?
+    s2.numbers.timeout(config.connection_timeout, "connection_timeout")?
+    s2.numbers.timeout(config.request_timeout, "request_timeout")?
+    config.retry.validate()?
+    let read_context = context.clone()
+    read_context.read_only = true
+    let next: Option<u64> = if query.start.position is .SeqNum(n) && !(query.start.clamp ?? false) { .Some(n) } else { .None }
+    ReadSession { initial: query.clone(), remaining: query.stop.clone(), config: config.clone(), context: move read_context,
+        state: State { next_seq_num: next, last_observed_tail: .None, is_caught_up: false, is_open: true } }
+}
+
+pub fn ReadSession.state(s: ReadSession) -> State { s.state.clone() }
+pub fn ReadSession.next_seq_num(s: ReadSession) -> Option<u64> { s.state.next_seq_num }
+pub fn ReadSession.last_observed_tail(s: ReadSession) -> Option<s2.StreamPosition> { s.state.last_observed_tail.clone() }
+pub fn ReadSession.is_caught_up(s: ReadSession) -> bool { s.state.is_caught_up }
+pub fn ReadSession.is_open(s: ReadSession) -> bool { s.state.is_open }
+
+priv fn ReadSession.end_attempt(mut s: ReadSession) {
+    if !(s.phase is .Idle) { s.actions.push(.Reset(s.request)) }
+    s.phase = .Idle
+    s.read_issued = false
+    s.deadline = .None
+}
+
+priv fn ReadSession.finish(mut s: ReadSession, error: Option<s2.errors.S2Error>) {
+    s.state.is_open = false
+    s.failure = error.clone()
+    s.batch = .None
+    s.end_attempt()
+    s.settle()
+}
+
+pub fn ReadSession.close(mut s: ReadSession) {
+    if s.state.is_open { s.finish(.Some(s2.errors.S2Error.close_session(s.context, .None))) }
+}
+
+pub fn ReadSession.abort(mut s: ReadSession) {
+    if s.state.is_open { s.finish(.Some(.AbortedError { context: s.context.clone() })) }
+}
+
+pub fn ReadSession.client_closed(mut s: ReadSession) { s.abort() }
+
+pub fn ReadSession.start_pull(mut s: ReadSession, pull: Pull) -> bool {
+    if s.pull.is_some() || s.item.is_some() { return false }
+    s.pull = .Some(pull.clone())
+    s.settle()
+    true
+}
+
+pub fn ReadSession.cancel_pull(mut s: ReadSession) -> bool {
+    if s.pull.is_none() { return false }
+    s.pull = .None
+    if s.read_issued { s.actions.push(.PauseRead(s.request)) }
+    s.read_issued = false
+    true
+}
+
+pub fn ReadSession.take_item(mut s: ReadSession) -> Option<Item> {
+    s.item.take()
+}
+
+priv fn ReadSession.yield_item(mut s: ReadSession, move item: Item) {
+    s.item = .Some(item)
+    s.pull = .None
+}
+
+priv fn ReadSession.settle(mut s: ReadSession) {
+    let .Some(pull) = s.pull else { return }
+    if pull.catch_up && s.state.is_caught_up {
+        s.yield_item(.Done)
+    } else if !s.state.is_open {
+        if s.failure is .Some(error) { s.yield_item(.Error(error.clone())) }
+        else { s.yield_item(.Done) }
+    } else if s.batch is .Some(batch) {
+        let tail = batch.tail.clone()
+        let size = batch.records.len()
+        let item: Item = if pull.view is .Records {
+            let record = batch.records[s.delivered].clone()
+            s.delivered += 1
+            s.state.next_seq_num = .Some(record.position.seq_num + 1)
+            .Record(record)
+        } else {
+            let records: Vec<s2.records.SequencedRecord> = []
+            for i in s.delivered..size { records.push(batch.records[i].clone()) }
+            s.delivered = size
+            s.state.next_seq_num = .Some(records[records.len() - 1].position.seq_num + 1)
+            .Batch(s2.proto.ReadBatch { records: move records, tail: tail.clone() })
+        }
+        s.state.is_caught_up = if tail is .Some(p) { s.state.next_seq_num == Option<u64>.Some(p.seq_num) } else { false }
+        s.yield_item(move item)
+        if s.delivered == size {
+            s.batch = .None
+            s.delivered = 0
+            if s.exhausted { s.finish(.None) }
+        }
+    }
+}
+
+priv fn ReadSession.remaining_wait(s: ReadSession, now: f64) -> Option<u64> {
+    let .Some(wait) = s.initial.stop.wait else { return .None }
+    let elapsed = std.num.max(0.0, now - (s.idle_since ?? now))
+    .Some(std.num.max(0.0f64, wait.to_f64() - elapsed).ceil().to_u64())
+}
+
+pub fn ReadSession.next_action(mut s: ReadSession, now: f64) -> Option<Action> {
+    if !s.actions.is_empty() { return try s.actions.remove(0) }
+    if !s.state.is_open || s.pull.is_none() { return .None }
+    if s.phase is .Idle {
+        if now < s.next_open { return .None }
+        s.request += 1
+        s.phase = .Connecting
+        s.deadline = .Some(now + s.config.connection_timeout)
+        s.progress = false
+        s.fetched = false
+        s.sent_wait = s.remaining_wait(now)
+        let options = s.remaining.clone()
+        options.wait = s.sent_wait
+        let start = if s.resolved {
+            s2.numbers.ReadStart { position: .SeqNum(s.state.next_seq_num ?? 0) }
+        } else { s.initial.start.clone() }
+        let action = Action.Open { request: s.request, attempt: s.attempt, new_connection: s.fresh, query: Query { start: move start, stop: move options } }
+        s.fresh = false
+        return .Some(action)
+    }
+    if s.phase is .Streaming && !s.read_issued {
+        s.read_issued = true
+        if s.deadline.is_none() { s.deadline = .Some(now + 20.0) }
+        return .Some(.Read(s.request))
+    }
+    .None
+}
+
+pub fn ReadSession.connected(mut s: ReadSession, request: u64, now: f64) {
+    if request == s.request && s.phase is .Connecting {
+        s.phase = .Opening
+        s.deadline = .Some(now + s.config.request_timeout)
+    }
+}
+
+pub fn ReadSession.establish(mut s: ReadSession, request: u64) {
+    if request == s.request && (s.phase is .Connecting || s.phase is .Opening) {
+        s.phase = .Streaming
+        s.deadline = .None
+    }
+}
+
+pub fn ReadSession.wake_at(s: ReadSession) -> Option<f64> {
+    if s.phase is .Idle && s.pull.is_some() { return .Some(s.next_open) }
+    if s.phase is .Streaming && s.pull.is_none() { return .None }
+    s.deadline
+}
+
+pub fn ReadSession.advance(mut s: ReadSession, now: f64, jitter: f64) {
+    if s.wake_at() is .Some(deadline) && now >= deadline && !(s.phase is .Idle) {
+        let error = if s.phase is .Connecting {
+            s2.errors.S2Error.ConnectError { context: s.context.clone(), message: "read connection timed out" }
+        } else { s2.errors.S2Error.TimeoutError { context: s.context.clone(), message: "read attempt timed out" } }
+        s.attempt_error(s.request, error, now, jitter, .None)
+    }
+}
+
+priv fn ReadSession.valid(s: ReadSession, batch: s2.proto.ReadBatch) -> bool {
+    if batch.records.is_empty() && batch.tail.is_none() { return false }
+    let next = s.state.next_seq_num
+    let timestamp = s.timestamp
+    for record in batch.records {
+        let p = record.position
+        if p.seq_num == std.u64.MAX || p.seq_num < (next ?? 0) || p.timestamp < (timestamp ?? 0) { return false }
+        next = .Some(p.seq_num + 1)
+        timestamp = .Some(p.timestamp)
+    }
+    if batch.tail is .Some(tail) {
+        if tail.seq_num < (next ?? 0) || tail.timestamp < (timestamp ?? 0) { return false }
+        if s.state.last_observed_tail is .Some(previous) {
+            if tail.seq_num < previous.seq_num || tail.timestamp < previous.timestamp { return false }
+        }
+    }
+    true
+}
+
+pub fn ReadSession.receive(mut s: ReadSession, request: u64, move batch: s2.proto.ReadBatch, advised: bool, now: f64) -> bool {
+    if request != s.request || !(s.phase is .Streaming) || !s.read_issued || s.pull.is_none() { return false }
+    if !s.valid(batch) {
+        s.finish(.Some(.ProtocolError { context: s.context.clone(), message: "invalid read batch" }))
+        return true
+    }
+    s.read_issued = false
+    s.deadline = .None
+    s.progress = true
+    s.attempt = 1
+    s.resolved = true
+    if batch.tail.is_some() { s.state.last_observed_tail = batch.tail.clone() }
+    if batch.tail is .Some(tail) && batch.records.is_empty() {
+        s.state.next_seq_num = .Some(tail.seq_num)
+        s.timestamp = .Some(tail.timestamp)
+        s.state.is_caught_up = true
+        if s.idle_since.is_none() { s.idle_since = .Some(now) }
+    } else {
+        s.idle_since = .Some(now)
+        s.fetched = true
+        for record in batch.records {
+            s.timestamp = .Some(record.position.timestamp)
+            if s.remaining.bytes is .Some(n) { s.remaining.bytes = .Some(n - std.num.min(n, record.metered_bytes())) }
+        }
+        if s.remaining.count is .Some(n) { s.remaining.count = .Some(n - std.num.min(n, batch.records.len())) }
+        s.batch = .Some(move batch)
+        s.exhausted = s.remaining.count == Option<u64>.Some(0) || s.remaining.bytes == Option<u64>.Some(0)
+    }
+    if advised { s.actions.push(.Retire(s.request)) }
+    if s.exhausted { s.end_attempt() }
+    else if advised && (s.advice_at.is_none() || now - (s.advice_at ?? now) >= 60.0) {
+        s.advice_at = .Some(now)
+        s.fresh = true
+        s.next_open = now
+        s.end_attempt()
+    }
+    s.settle()
+    true
+}
+
+pub fn ReadSession.attempt_error(mut s: ReadSession, request: u64, error: s2.errors.S2Error, now: f64, jitter: f64, retry_after_ms: Option<u64>) {
+    if request != s.request || s.phase is .Idle { return }
+    let server = error.server_error()
+    let draining = if server is .Some(e) { e.status == 503 && e.code == Option<str>.Some("server_draining") } else { false }
+    let hot = if server is .Some(e) { e.status == 502 && e.code == Option<str>.Some("hot_server") } else { false }
+    if draining || hot {
+        s.fresh = true
+        s.actions.push(.Retire(request))
+    }
+    if draining && s.progress {
+        s.attempt = 1
+        s.next_open = now
+    } else if error.is_retryable() && (s.attempt < s.config.retry.max_attempts || s.config.retry_policy is .Unbounded) {
+        s.next_open = now + s.config.retry.delay_seconds(s.attempt - 1, jitter, retry_after_ms)
+        if s.attempt < std.u64.MAX { s.attempt += 1 }
+    } else {
+        s.finish(.Some(error.clone()))
+        return
+    }
+    s.end_attempt()
+}
+
+pub fn ReadSession.response_end(mut s: ReadSession, request: u64, end: s2.s2s.End, now: f64, jitter: f64) -> bool {
+    if request != s.request || !(s.phase is .Streaming) || !s.read_issued || s.pull.is_none() { return false }
+    if end is .Error(error) {
+        s.attempt_error(request, error, now, jitter, .None)
+    } else if s.initial.stop.count.is_some() || s.initial.stop.bytes.is_some() || s.initial.stop.until.is_some() || s.initial.stop.wait.is_some() {
+        if s.fetched && s.state.is_caught_up && (s.sent_wait ?? 0) < (s.initial.stop.wait ?? 0) && (s.remaining_wait(now) ?? 0) > 0 {
+            s.idle_since = .Some(now)
+            s.next_open = now
+            s.end_attempt()
+        } else { s.finish(.None) }
+    } else {
+        s.attempt_error(request, .ConnectionLostError { context: s.context.clone(), unprocessed: false, message: "read response ended" }, now, jitter, .None)
+    }
+    true
+}

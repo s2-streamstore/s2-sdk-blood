@@ -1,0 +1,332 @@
+namespace s2.client_tests
+
+priv fn pos(seq_num: u64) -> s2.StreamPosition { s2.StreamPosition { seq_num, timestamp: 7 } }
+
+priv fn batch() -> s2.records.AppendBatch fails { s2.errors.S2Error } {
+    s2.records.AppendBatch.new([s2.records.AppendRecord.new(b"hello".to_vec(), [], .None)?], .Some(1), .None)?
+}
+
+test "live append options override client retry policy and timeouts" {
+    provide { std.sys.Host } {
+        let settings = s2.retry.ClientSettings { connection_timeout: 3.0, request_timeout: 5.0 }
+        let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.defaults(), settings)?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let config = s2.append_session.Config { connection_timeout: 1.0, request_timeout: 2.0,
+            retry: s2.retry.RetryConfig { append_retry_policy: .NoSideEffects } }
+        let live = stream.append_session(.Some(config))?
+        defer s2.LiveAppendSession.release(move live)
+        let _ = live.session.submit(batch()?, 0.0)
+        assert live.session.next_action(0.0) is .Some(.Open { .. })
+        assert live.session.wake_at() == .Some(1.0)
+        live.session.connected(0.0)
+        assert live.session.wake_at() == .Some(2.0)
+        live.session.establish(0.0)
+        assert live.session.next_action(0.0) is .Some(.Send(_))
+        live.session.attempt_error(.ConnectionLostError { context: s2.errors.Context { operation: "append" },
+            unprocessed: false, message: "ack lost" }, 0.0, 0.0, .None)
+        assert live.session.closed() is .Some(.Err(_))
+
+        let defaulted = stream.producer(s2.records.BatchingConfig { linger: 0.0 })?
+        defer s2.LiveProducer.release(move defaulted)
+        let _ = defaulted.producer.submit(s2.records.AppendRecord.new([], [], .None)?, 0.0)
+        assert defaulted.producer.next_action(0.0) is .Some(.Open { .. })
+        assert defaulted.producer.wake_at() == .Some(3.0)
+    }
+}
+
+test "basin config JSON omits unset flags and preserves explicit false" {
+    let empty = std.json.encode(s2.types.BasinConfig {})
+    assert empty == "{}"
+    let config = s2.types.BasinConfig { create_stream_on_read: .Some(false) }
+    let encoded = std.json.encode(config)
+    assert encoded == "{\"create_stream_on_read\":false}"
+    let decoded = std.json.decode<s2.types.BasinConfig>(encoded)?
+    assert decoded.create_stream_on_read == .Some(false)
+    assert decoded.create_stream_on_append.is_none()
+    assert (try std.json.decode<s2.types.BasinConfig>("{\"create_stream_on_append\":42}")).is_err()
+}
+
+test "unary records request headers, base64, query and decoded responses" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let base = "http://127.0.0.1:8080"
+        let settings = s2.retry.ClientSettings { compression: .None }
+        let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.new(base, base)?, settings)?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("test/records", .Some(s2.keys.EncryptionKey.from_bytes("test-key")?))?
+        defer s2.S2Stream.release(move stream)
+        let path = "/v1/streams/test%2Frecords/records"
+        http.ClientStubCtrl.on_get("$path/tail", 200, "{\"tail\":{\"seq_num\":2,\"timestamp\":7}}")
+        http.ClientStubCtrl.on_post(path, 200, "{\"start\":{\"seq_num\":1,\"timestamp\":7},\"end\":{\"seq_num\":2,\"timestamp\":7},\"tail\":{\"seq_num\":2,\"timestamp\":7}}")
+        http.ClientStubCtrl.on_get(path, 200, "{\"records\":[{\"seq_num\":1,\"timestamp\":7,\"body\":\"aGVsbG8=\"}]}")
+
+        let tail = stream.check_tail() catch { err => { std.sys.Stdio.write_out(err.message()) ?? (); fail err } }
+        assert tail.seq_num == 2
+        let ack = stream.append(batch()?) catch { err => { std.sys.Stdio.write_out(err.message()) ?? (); fail err } }
+        assert ack.end is .Some(p) && p.seq_num == 2
+        let read = stream.read(s2.read_session.Query {
+            start: s2.numbers.ReadStart { position: .SeqNum(1) },
+            stop: s2.numbers.ReadStop { count: .Some(1) },
+        }) catch { err => { std.sys.Stdio.write_out(err.message()) ?? (); fail err } }
+        assert read.records[0].body == b"hello".to_vec()
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3
+        for req in requests {
+            assert req.headers.get("authorization") == .Some("Bearer test-token")
+            assert req.headers.get("s2-basin") == .Some("examples")
+            assert req.headers.get("accept-encoding") == .Some("identity")
+            assert req.headers.get("s2-attempt") == .Some("1")
+        }
+        assert requests[0].headers.get("s2-encryption-key").is_none()
+        assert requests[1].headers.get("s2-encryption-key") == .Some("dGVzdC1rZXk=")
+        assert requests[2].url == "$base$path?seq_num=1&count=1"
+        let .Json { data } = requests[1].body else { assert false; return }
+        assert data.contains("aGVsbG8=")
+        client.close()
+        assert (try stream.check_tail()).is_err()
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "management calls, open enums and empty pages" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.defaults(), s2.retry.ClientSettings {})?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        http.ClientStubCtrl.on_get("/v1/basins", 200, "{\"basins\":[],\"has_more\":false}")
+        http.ClientStubCtrl.on_post("/v1/basins", 201, "{\"name\":\"examples\",\"created_at\":\"2026-01-01T00:00:00Z\"}")
+        http.ClientStubCtrl.on_get("/v1/streams", 200, "{\"streams\":[{\"name\":\"s\",\"created_at\":\"2026-01-01T00:00:00Z\",\"cipher\":\"future-cipher\"}],\"has_more\":false}")
+        http.ClientStubCtrl.on_get("/v1/access-tokens", 200, "{\"access_tokens\":[],\"has_more\":false}")
+        http.ClientStubCtrl.on_get("/v1/network-policies", 200, "{\"network_policies\":[],\"has_more\":false}")
+        http.ClientStubCtrl.on_get("/v1/metrics", 200, "{\"values\":[{\"future_metric\":{}}]}")
+        http.ClientStubCtrl.on_get("/v1/metrics/examples", 200, "{\"values\":[]}")
+        http.ClientStubCtrl.on_get("/v1/metrics/examples/a%2Fb", 200, "{\"values\":[]}")
+        http.ClientStubCtrl.on_get("/v1/basins/examples", 200, "{}")
+        http.ClientStubCtrl.on_patch("/v1/basins/examples", 200, "{\"create_stream_on_read\":true}")
+        http.ClientStubCtrl.on_get("/v1/streams/broken", 302, "")
+        http.ClientStubCtrl.on_post("/v1/access-tokens", 201, "{\"access_token\":\"test-issued-token\"}")
+        http.ClientStubCtrl.on_delete("/v1/access-tokens/test-id", 404, "{\"code\":\"access_token_not_found\",\"message\":\"gone\"}")
+        let policy = "{\"id\":\"test-policy\",\"slug\":\"policy\",\"created_at\":\"2026-01-01T00:00:00Z\",\"policy\":{\"public_net\":{\"cidrs\":[\"192.0.2.0/24\"]}}}"
+        http.ClientStubCtrl.on_post("/v1/network-policies", 201, policy)
+        http.ClientStubCtrl.on_get("/v1/network-policies/test-policy", 200, policy)
+        http.ClientStubCtrl.on_delete("/v1/network-policies/test-policy", 204, "")
+        try {
+        assert client.list_basins()?.basins.len() == 0
+        assert client.create_basin(s2.types.CreateBasinRequest { basin: "examples" })?.name == "examples"
+        let result = basin.list_streams()?
+        assert result.streams[0].cipher is .Some(.Unknown("future-cipher"))
+        assert client.list_access_tokens()?.access_tokens.len() == 0
+        assert client.list_network_policies()?.network_policies.len() == 0
+        assert client.account_metrics(.ActiveBasins, s2.types.MetricsOptions {}, ["a", "b"])?.values[0] is .Unknown("future_metric")
+        assert client.basin_metrics("examples", .BasinOps)?.values.is_empty()
+        assert client.stream_metrics("examples", "a/b", .Storage)?.values.is_empty()
+        let _ = client.get_basin_config("examples")?
+        let redirect = (try basin.get_stream_config("broken")).err()
+        assert redirect is .Some(err) && err.server_error() is .Some(server) && server.status == 302
+        let patched = client.reconfigure_basin("examples", s2.types.BasinReconfiguration { create_stream_on_read: .Set(true), create_stream_on_append: .Reset })?
+        assert patched.create_stream_on_read == .Some(true)
+        let issued = client.issue_access_token(s2.types.IssueAccessTokenRequest { id: "test-id", scope: s2.types.AccessTokenScope {} })?
+        assert issued.access_token == "test-issued-token"
+        client.revoke_access_token("test-id")?
+        let created = client.create_network_policy(s2.types.CreateNetworkPolicyRequest { slug: "policy", policy: s2.types.NetworkPolicy { public_net: .Some(.Cidrs(["192.0.2.0/24"])) } })?
+        assert created.id == "test-policy"
+        assert client.get_network_policy("test-policy")?.slug == "policy"
+        client.delete_network_policy("test-policy")?
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].url == "https://a.s2.dev/v1/basins"
+        assert requests[1].headers.get("s2-request-token").is_some()
+        assert requests[2].url == "https://examples.b.s2.dev/v1/streams"
+        assert requests[2].headers.get("s2-basin").is_none()
+        assert requests[5].url == "https://a.s2.dev/v1/metrics?set=active-basins&token_id=a&token_id=b"
+        assert requests[10].body is .Json { data } && data.contains("\"create_stream_on_append\":null")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v1/basins", 200, "{\"basins\":[],\"has_more\":true}")
+        assert (try client.list_basins()).is_err()
+        } catch { err => { std.sys.Stdio.write_out(err.message()) ?? (); fail err } }
+    }
+}
+
+test "repeated retry-after-ms headers on an HTTP response are ignored" {
+    let headers = http.ClientHeaders.new()
+    headers.append("retry-after-ms", "20000")?
+    let response = http.ClientResponse { status: 503, headers: headers.clone() }
+    assert s2.transport.retry_after(response.headers) == .Some(20000)
+    headers.append("Retry-After-Ms", "20000")?
+    let retry = http.StubRoute.ok(.Get, .Exact { path: "/v1/basins" }, 503, move headers, b"{\"code\":\"hot_server\",\"message\":\"busy\"}".to_vec())
+    provide { http.Client.Stub(http.ClientStubConfig { routes: [move retry] }), std.sys.Clock.Live, std.sys.Random.Live } {
+        let settings = s2.retry.ClientSettings { retry: s2.retry.RetryConfig { min_base_delay: 0.0, max_base_delay: 0.0 } }
+        let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.defaults(), settings)?
+        defer s2.S2Client.release(move client)
+        let error = (try client.list_basins()).err()
+        assert error is .Some(err) && err.server_error() is .Some(server) && server.status == 503
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3
+        assert requests[1].headers.get("s2-attempt") == .Some("2")
+        assert requests[2].headers.get("s2-attempt") == .Some("3")
+    }
+}
+
+priv fn serve_append_run(mut sock: http.H2Socket) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, s2.errors.S2Error, proto.Error }
+{
+    let deadline = http.read_deadline(std.sys.Clock.now(), 3000)
+    let .Some(.Headers { stream, headers, end_stream }) = sock.next_stream(deadline)? else { return false }
+    assert !end_stream
+    let content_type = false
+    for field in headers {
+        if field.named("content-type") { content_type = std.bytes.eq(field.value, "s2s/proto") }
+    }
+    assert content_type
+    sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "s2s/proto")], false)?
+    let decoder = s2.s2s.Decoder.new(s2.errors.Context { operation: "loopback" }, .None)
+    loop {
+        let .Some(.Data { bytes, .. }) = sock.next_stream(deadline)? else { return false }
+        sock.release_stream_capacity(stream, bytes.len())?
+        let messages = decoder.push(bytes)
+        if messages.is_empty() { continue }
+        let input = s2.proto.decode_append_input(messages[0].payload)?
+        assert input.records[0].body == b"hello".to_vec()
+        let ack = s2.proto.AppendAck { start: .Some(pos(1)), end: .Some(pos(2)), tail: .Some(pos(2)) }
+        let frame = s2.s2s.encode(s2.proto.encode_append_ack(ack), .None, false)?
+        sock.send_data(stream, frame, true)?
+        sock.flush(deadline)?
+        return true
+    }
+}
+
+priv fn serve_append(move peer: std.os.Fd) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let sock = http.H2Socket.accept(move peer, http.H2Config.streaming()) catch { _ => return .Err("accept failed") }
+    defer http.H2Socket.close(move sock)
+    try { .Ok(serve_append_run(mut sock)?) } catch { _ => .Err("append exchange failed") }
+}
+
+priv fn append_live(port: u16) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    try {
+        let origin = "http://127.0.0.1:$port"
+        let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.new(origin, origin)?, s2.retry.ClientSettings { compression: .None })?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let live = stream.append_session()?
+        defer s2.LiveAppendSession.release(move live)
+        let id = live.session.submit(batch()?, s2.transport.now_seconds())
+        for _ in 0..70 {
+            live.drive()
+            if live.session.outcome(id) is .Some(outcome) {
+                if outcome is .Err(error) { return .Err(error.message()) }
+                return .Ok(true)
+            }
+        }
+        .Err("no append outcome")
+    } catch { error => .Err(error.message()) }
+}
+
+test "live HTTP2 s2s append session frame round trip" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks }
+    {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let client: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork { append_live(port) }
+            let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+            let server = match move accepted { .Some(peer) => serve_append(move peer), .None => Result<bool, str>.Err("no peer") }
+            let result = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client)
+            assert server is .Ok(true)
+            assert result is .Ok(.Ok(true))
+        }
+    }
+}
+
+priv fn serve_read_run(mut sock: http.H2Socket) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, s2.errors.S2Error }
+{
+    let deadline = http.read_deadline(std.sys.Clock.now(), 3000)
+    let .Some(.Headers { stream, headers, end_stream }) = sock.next_stream(deadline)? else { return false }
+    assert end_stream
+    let path_matches = false
+    for field in headers {
+        if field.named(":path") { path_matches = std.bytes.eq(field.value, "/v1/streams/events/records?seq_num=1&count=1") }
+    }
+    assert path_matches
+    sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "s2s/proto")], false)?
+    let batch = s2.proto.ReadBatch { records: [s2.records.SequencedRecord { position: pos(1), body: b"hello".to_vec(), headers: [] }], tail: .Some(pos(2)) }
+    let frame = s2.s2s.encode(s2.proto.encode_read_batch(batch), .None, false)?
+    sock.send_data(stream, frame[0..2], false)?
+    sock.flush(deadline)?
+    sock.send_data(stream, frame[2..frame.len()], true)?
+    sock.flush(deadline)?
+    // Keep the peer open until the client has consumed the response.
+    loop {
+        let poll: Option<http.H2Poll> = try sock.poll_stream(deadline)
+        if poll.is_none() || poll is .Some(.Eof) || poll is .Some(.Timeout) { break }
+    }
+    true
+}
+
+priv fn serve_read(move peer: std.os.Fd) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let sock = http.H2Socket.accept(move peer, http.H2Config.streaming()) catch { _ => return .Err("accept failed") }
+    defer http.H2Socket.close(move sock)
+    try { .Ok(serve_read_run(mut sock)?) } catch { _ => .Err("read exchange failed") }
+}
+
+priv fn read_live(port: u16) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    try {
+        let origin = "http://127.0.0.1:$port"
+        let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.new(origin, origin)?, s2.retry.ClientSettings { compression: .None })?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let live = stream.read_session(s2.read_session.Query { start: s2.numbers.ReadStart { position: .SeqNum(1) },
+            stop: s2.numbers.ReadStop { count: .Some(1) } })?
+        defer s2.LiveReadSession.release(move live)
+        if !live.session.start_pull(s2.read_session.Pull {}) { return .Err("read pull was not started") }
+        for _ in 0..70 {
+            live.drive()
+            if live.session.take_item() is .Some(item) {
+                if item is .Error(error) { return .Err(error.message()) }
+                return .Ok(item is .Record(record) && record.position.seq_num == 1 && record.body == b"hello".to_vec())
+            }
+        }
+        .Err("no read outcome")
+    } catch { error => .Err(error.message()) }
+}
+
+test "live HTTP2 s2s read session decodes a frame split across DATA events" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host }
+    {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let client: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork { read_live(port) }
+            let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+            let server = match move accepted { .Some(peer) => serve_read(move peer), .None => Result<bool, str>.Err("no peer") }
+            let result = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client)
+            if result is .Ok(.Err(message)) { std.sys.Stdio.write_out("$message\n")? }
+            assert server is .Ok(true)
+            assert result is .Ok(.Ok(true))
+        }
+    }
+}

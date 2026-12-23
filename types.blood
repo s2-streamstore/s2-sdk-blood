@@ -1,0 +1,788 @@
+namespace s2.types
+
+pub struct BasinConfig {
+    pub create_stream_on_append: Option<bool> = .None,
+    pub create_stream_on_read: Option<bool> = .None,
+    pub default_stream_config: Option<StreamConfig> = .None,
+    pub stream_cipher: Option<EncryptionAlgorithm> = .None,
+}
+
+@derive(std.Json)
+priv struct BasinConfigJson {
+    priv create_stream_on_append: Option<bool> = .None,
+    priv create_stream_on_read: Option<bool> = .None,
+    priv default_stream_config: Option<StreamConfig> = .None,
+    priv stream_cipher: Option<EncryptionAlgorithm> = .None,
+}
+
+impl std.Json for BasinConfig {
+    fn absent() -> BasinConfig fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "BasinConfig", found: .Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> BasinConfig fails { std.json.Bad } {
+        BasinConfig.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> BasinConfig fails { std.json.Bad } {
+        let value = BasinConfigJson.from_json_at(bytes, mut at, depth)?
+        BasinConfig { create_stream_on_append: value.create_stream_on_append, create_stream_on_read: value.create_stream_on_read,
+            default_stream_config: value.default_stream_config.clone(), stream_cipher: value.stream_cipher.clone() }
+    }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let body = "{"
+        if x.create_stream_on_append is .Some(value) { patch_field<bool>(mut body, "create_stream_on_append", .Set(value)) }
+        if x.create_stream_on_read is .Some(value) { patch_field<bool>(mut body, "create_stream_on_read", .Set(value)) }
+        if x.default_stream_config is .Some(value) { patch_field<StreamConfig>(mut body, "default_stream_config", .Set(value.clone())) }
+        if x.stream_cipher is .Some(value) { patch_field<EncryptionAlgorithm>(mut body, "stream_cipher", .Set(value.clone())) }
+        body.push("}")
+        std.json.put(mut out, mut at, body)
+    }
+}
+
+@derive(std.Json)
+pub struct BasinInfo {
+    pub created_at: str,
+    pub deleted_at: Option<str> = .None,
+    pub location: Option<str> = .None,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct CreateBasinRequest {
+    pub basin: str,
+    pub config: Option<BasinConfig> = .None,
+    pub location: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct EnsureBasinRequest {
+    pub config: Option<BasinConfig> = .None,
+    pub location: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct StreamConfig {
+    pub delete_on_empty: Option<DeleteOnEmptyConfig> = .None,
+    pub retention_policy: Option<RetentionPolicy> = .None,
+    pub storage_class: Option<str> = .None,
+    pub timestamping: Option<TimestampingConfig> = .None,
+}
+
+pub fn StreamConfig.validate(config: StreamConfig) fails { s2.errors.S2Error } {
+    if config.retention_policy is .Some(.Age(0)) {
+        fail s2.errors.validation("configure stream", "retention age must be positive")
+    }
+    if config.retention_policy is .Some(.Unknown(_)) {
+        fail s2.errors.validation("configure stream", "unknown retention policy")
+    }
+}
+
+@derive(std.Json)
+pub struct StreamInfo {
+    pub cipher: Option<EncryptionAlgorithm> = .None,
+    pub created_at: str,
+    pub deleted_at: Option<str> = .None,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct CreateStreamRequest {
+    pub config: Option<StreamConfig> = .None,
+    pub stream: str,
+}
+
+@derive(std.Json)
+pub struct DeleteOnEmptyConfig {
+    pub min_age_secs: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct TimestampingConfig {
+    pub mode: Option<TimestampingMode> = .None,
+    pub uncapped: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct AccessTokenScope {
+    pub access_tokens: Option<ResourceSet> = .None,
+    pub basins: Option<ResourceSet> = .None,
+    pub op_groups: Option<PermittedOperationGroups> = .None,
+    pub ops: Option<Vec<Operation>> = .None,
+    pub streams: Option<ResourceSet> = .None,
+}
+
+@derive(std.Json)
+pub struct AccessTokenInfo {
+    pub auto_prefix_streams: bool,
+    pub expires_at: Option<str> = .None,
+    pub id: str,
+    pub network_policy: Option<str> = .None,
+    pub scope: AccessTokenScope,
+}
+
+@derive(std.Json)
+pub struct IssueAccessTokenRequest {
+    pub auto_prefix_streams: Option<bool> = .None,
+    pub expires_at: Option<str> = .None,
+    pub id: str,
+    pub network_policy: Option<str> = .None,
+    pub scope: AccessTokenScope,
+}
+
+@derive(std.Json)
+pub struct IssueAccessTokenResponse {
+    pub access_token: str,
+}
+
+@derive(std.Json)
+pub struct NetworkPolicy {
+    pub private_net: Option<PrivateNetPolicy> = .None,
+    pub public_net: Option<PublicNetPolicy> = .None,
+}
+
+@derive(std.Json)
+pub struct NetworkPolicyInfo {
+    pub created_at: str,
+    pub id: str,
+    pub policy: NetworkPolicy,
+    pub slug: str,
+}
+
+@derive(std.Json)
+pub struct CreateNetworkPolicyRequest {
+    pub policy: NetworkPolicy,
+    pub slug: str,
+}
+
+@derive(std.Json)
+pub struct AwsPrivateNet {
+    pub private_dns_name: Option<str> = .None,
+    pub service_name: str,
+}
+
+@derive(std.Json)
+pub struct AwsPrivateNetPolicy {
+    pub vpce_ids: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ReadWritePermissions {
+    pub read: Option<bool> = .None,
+    pub write: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct PermittedOperationGroups {
+    pub account: Option<ReadWritePermissions> = .None,
+    pub basin: Option<ReadWritePermissions> = .None,
+    pub stream: Option<ReadWritePermissions> = .None,
+}
+
+@derive(std.Json)
+pub struct ListAccessTokensResponse {
+    pub access_tokens: Vec<AccessTokenInfo>,
+    pub has_more: bool,
+}
+
+@derive(std.Json)
+pub struct ListBasinsResponse {
+    pub basins: Vec<BasinInfo>,
+    pub has_more: bool,
+}
+
+@derive(std.Json)
+pub struct ListStreamsResponse {
+    pub has_more: bool,
+    pub streams: Vec<StreamInfo>,
+}
+
+@derive(std.Json)
+pub struct ListNetworkPoliciesResponse {
+    pub has_more: bool,
+    pub network_policies: Vec<NetworkPolicyInfo>,
+}
+
+@derive(std.Json)
+pub struct MetricSetResponse {
+    pub values: Vec<Metric>,
+}
+
+@derive(std.Json)
+pub struct LabelMetric {
+    pub name: str,
+    pub values: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct RecordMetric {
+    pub fields: std.Map<str, str>,
+    pub name: str,
+    pub timestamp: u64,
+}
+
+@derive(std.Json)
+pub struct ScalarMetric {
+    pub name: str,
+    pub unit: MetricUnit,
+    pub value: f64,
+}
+
+@derive(std.Json)
+pub struct GaugeMetric {
+    pub name: str,
+    pub unit: MetricUnit,
+    pub values: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+pub struct AccumulationMetric {
+    pub interval: TimeseriesInterval,
+    pub name: str,
+    pub unit: MetricUnit,
+    pub values: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+pub struct LocationInfo {
+    pub default_storage_class: Option<str> = .None,
+    pub is_private: bool,
+    pub name: str,
+    pub private_net: Option<PrivateNet> = .None,
+    pub storage_classes: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+pub struct InfiniteRetention {
+}
+
+@derive(std.Json)
+pub struct TailResponse {
+    pub tail: s2.StreamPosition,
+}
+
+pub enum EncryptionAlgorithm { Aegis256, Aes256Gcm, Unknown(str) }
+
+impl std.Json for EncryptionAlgorithm {
+    fn absent() -> EncryptionAlgorithm fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "EncryptionAlgorithm", found: .Missing } }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EncryptionAlgorithm fails { std.json.Bad } { EncryptionAlgorithm.from_json(bytes, mut at)? }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire = match x {
+            .Aegis256 => "aegis-256",
+            .Aes256Gcm => "aes-256-gcm",
+            .Unknown(v) => v.clone(),
+        }
+        std.json.put_str(mut out, mut at, wire)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EncryptionAlgorithm fails { std.json.Bad } {
+        let wire = std.json.get_str(bytes, mut at)?
+        match wire {
+            "aegis-256" => .Aegis256,
+            "aes-256-gcm" => .Aes256Gcm,
+            _ => .Unknown(wire.clone()),
+        }
+    }
+}
+
+pub enum TimestampingMode { ClientPrefer, ClientRequire, Arrival, Unknown(str) }
+
+impl std.Json for TimestampingMode {
+    fn absent() -> TimestampingMode fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "TimestampingMode", found: .Missing } }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TimestampingMode fails { std.json.Bad } { TimestampingMode.from_json(bytes, mut at)? }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire = match x {
+            .ClientPrefer => "client-prefer",
+            .ClientRequire => "client-require",
+            .Arrival => "arrival",
+            .Unknown(v) => v.clone(),
+        }
+        std.json.put_str(mut out, mut at, wire)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TimestampingMode fails { std.json.Bad } {
+        let wire = std.json.get_str(bytes, mut at)?
+        match wire {
+            "client-prefer" => .ClientPrefer,
+            "client-require" => .ClientRequire,
+            "arrival" => .Arrival,
+            _ => .Unknown(wire.clone()),
+        }
+    }
+}
+
+pub enum MetricUnit { Bytes, Operations, Usd, Unknown(str) }
+
+impl std.Json for MetricUnit {
+    fn absent() -> MetricUnit fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "MetricUnit", found: .Missing } }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> MetricUnit fails { std.json.Bad } { MetricUnit.from_json(bytes, mut at)? }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire = match x {
+            .Bytes => "bytes",
+            .Operations => "operations",
+            .Usd => "usd",
+            .Unknown(v) => v.clone(),
+        }
+        std.json.put_str(mut out, mut at, wire)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> MetricUnit fails { std.json.Bad } {
+        let wire = std.json.get_str(bytes, mut at)?
+        match wire {
+            "bytes" => .Bytes,
+            "operations" => .Operations,
+            "usd" => .Usd,
+            _ => .Unknown(wire.clone()),
+        }
+    }
+}
+
+pub enum TimeseriesInterval { Minute, Hour, Day, Unknown(str) }
+
+impl std.Json for TimeseriesInterval {
+    fn absent() -> TimeseriesInterval fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "TimeseriesInterval", found: .Missing } }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TimeseriesInterval fails { std.json.Bad } { TimeseriesInterval.from_json(bytes, mut at)? }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire = match x {
+            .Minute => "minute",
+            .Hour => "hour",
+            .Day => "day",
+            .Unknown(v) => v.clone(),
+        }
+        std.json.put_str(mut out, mut at, wire)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TimeseriesInterval fails { std.json.Bad } {
+        let wire = std.json.get_str(bytes, mut at)?
+        match wire {
+            "minute" => .Minute,
+            "hour" => .Hour,
+            "day" => .Day,
+            _ => .Unknown(wire.clone()),
+        }
+    }
+}
+
+pub enum Operation { ListBasins, CreateBasin, DeleteBasin, ReconfigureBasin, GetBasinConfig, IssueAccessToken, RevokeAccessToken, ListAccessTokens, ListStreams, CreateStream, DeleteStream, GetStreamConfig, ReconfigureStream, CheckTail, Append, Read, Trim, Fence, AccountMetrics, BasinMetrics, StreamMetrics, ListLocations, GetDefaultLocation, SetDefaultLocation, ListNetworkPolicies, CreateNetworkPolicy, GetNetworkPolicy, DeleteNetworkPolicy, Unknown(str) }
+
+impl std.Json for Operation {
+    fn absent() -> Operation fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "Operation", found: .Missing } }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Operation fails { std.json.Bad } { Operation.from_json(bytes, mut at)? }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire = match x {
+            .ListBasins => "list-basins",
+            .CreateBasin => "create-basin",
+            .DeleteBasin => "delete-basin",
+            .ReconfigureBasin => "reconfigure-basin",
+            .GetBasinConfig => "get-basin-config",
+            .IssueAccessToken => "issue-access-token",
+            .RevokeAccessToken => "revoke-access-token",
+            .ListAccessTokens => "list-access-tokens",
+            .ListStreams => "list-streams",
+            .CreateStream => "create-stream",
+            .DeleteStream => "delete-stream",
+            .GetStreamConfig => "get-stream-config",
+            .ReconfigureStream => "reconfigure-stream",
+            .CheckTail => "check-tail",
+            .Append => "append",
+            .Read => "read",
+            .Trim => "trim",
+            .Fence => "fence",
+            .AccountMetrics => "account-metrics",
+            .BasinMetrics => "basin-metrics",
+            .StreamMetrics => "stream-metrics",
+            .ListLocations => "list-locations",
+            .GetDefaultLocation => "get-default-location",
+            .SetDefaultLocation => "set-default-location",
+            .ListNetworkPolicies => "list-network-policies",
+            .CreateNetworkPolicy => "create-network-policy",
+            .GetNetworkPolicy => "get-network-policy",
+            .DeleteNetworkPolicy => "delete-network-policy",
+            .Unknown(v) => v.clone(),
+        }
+        std.json.put_str(mut out, mut at, wire)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Operation fails { std.json.Bad } {
+        let wire = std.json.get_str(bytes, mut at)?
+        match wire {
+            "list-basins" => .ListBasins,
+            "create-basin" => .CreateBasin,
+            "delete-basin" => .DeleteBasin,
+            "reconfigure-basin" => .ReconfigureBasin,
+            "get-basin-config" => .GetBasinConfig,
+            "issue-access-token" => .IssueAccessToken,
+            "revoke-access-token" => .RevokeAccessToken,
+            "list-access-tokens" => .ListAccessTokens,
+            "list-streams" => .ListStreams,
+            "create-stream" => .CreateStream,
+            "delete-stream" => .DeleteStream,
+            "get-stream-config" => .GetStreamConfig,
+            "reconfigure-stream" => .ReconfigureStream,
+            "check-tail" => .CheckTail,
+            "append" => .Append,
+            "read" => .Read,
+            "trim" => .Trim,
+            "fence" => .Fence,
+            "account-metrics" => .AccountMetrics,
+            "basin-metrics" => .BasinMetrics,
+            "stream-metrics" => .StreamMetrics,
+            "list-locations" => .ListLocations,
+            "get-default-location" => .GetDefaultLocation,
+            "set-default-location" => .SetDefaultLocation,
+            "list-network-policies" => .ListNetworkPolicies,
+            "create-network-policy" => .CreateNetworkPolicy,
+            "get-network-policy" => .GetNetworkPolicy,
+            "delete-network-policy" => .DeleteNetworkPolicy,
+            _ => .Unknown(wire.clone()),
+        }
+    }
+}
+
+pub enum BasinState { Active, Deleting, Unknown(str) }
+
+impl std.Json for BasinState {
+    fn absent() -> BasinState fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "BasinState", found: .Missing } }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> BasinState fails { std.json.Bad } { BasinState.from_json(bytes, mut at)? }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire = match x {
+            .Active => "active",
+            .Deleting => "deleting",
+            .Unknown(v) => v.clone(),
+        }
+        std.json.put_str(mut out, mut at, wire)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> BasinState fails { std.json.Bad } {
+        let wire = std.json.get_str(bytes, mut at)?
+        match wire {
+            "active" => .Active,
+            "deleting" => .Deleting,
+            _ => .Unknown(wire.clone()),
+        }
+    }
+}
+
+pub enum ProvisionResult { Created, Updated, Noop, Unknown(str) }
+
+impl std.Json for ProvisionResult {
+    fn absent() -> ProvisionResult fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "ProvisionResult", found: .Missing } }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ProvisionResult fails { std.json.Bad } { ProvisionResult.from_json(bytes, mut at)? }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire = match x {
+            .Created => "created",
+            .Updated => "updated",
+            .Noop => "noop",
+            .Unknown(v) => v.clone(),
+        }
+        std.json.put_str(mut out, mut at, wire)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ProvisionResult fails { std.json.Bad } {
+        let wire = std.json.get_str(bytes, mut at)?
+        match wire {
+            "created" => .Created,
+            "updated" => .Updated,
+            "noop" => .Noop,
+            _ => .Unknown(wire.clone()),
+        }
+    }
+}
+
+pub enum AccountMetricSet { ActiveBasins, AccountOps, EstimatedBillableUsage, TokenActivity }
+
+pub fn AccountMetricSet.wire(set: AccountMetricSet) -> str {
+    match set {
+        .ActiveBasins => "active-basins",
+        .AccountOps => "account-ops",
+        .EstimatedBillableUsage => "estimated-billable-usage",
+        .TokenActivity => "token-activity",
+    }
+}
+
+pub enum BasinMetricSet { Storage, AppendOps, ReadOps, ReadThroughput, AppendThroughput, BasinOps }
+
+pub fn BasinMetricSet.wire(set: BasinMetricSet) -> str {
+    match set {
+        .Storage => "storage",
+        .AppendOps => "append-ops",
+        .ReadOps => "read-ops",
+        .ReadThroughput => "read-throughput",
+        .AppendThroughput => "append-throughput",
+        .BasinOps => "basin-ops",
+    }
+}
+
+pub enum StreamMetricSet { Storage }
+
+pub fn StreamMetricSet.wire(set: StreamMetricSet) -> str {
+    match set {
+        .Storage => "storage",
+    }
+}
+
+pub enum Metric { Scalar(ScalarMetric), Accumulation(AccumulationMetric), Gauge(GaugeMetric), Label(LabelMetric), Record(RecordMetric), Unknown(str) }
+
+impl std.Json for Metric {
+    fn absent() -> Metric fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "Metric", found: .Missing } }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Scalar(v) => put_tag(mut out, mut at, "scalar", v),
+            .Accumulation(v) => put_tag(mut out, mut at, "accumulation", v),
+            .Gauge(v) => put_tag(mut out, mut at, "gauge", v),
+            .Label(v) => put_tag(mut out, mut at, "label", v),
+            .Record(v) => put_tag(mut out, mut at, "record", v),
+            .Unknown(tag) => put_tag(mut out, mut at, tag, std.json.Value.Null),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Metric fails { std.json.Bad } { decode_Metric(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Metric fails { std.json.Bad } { decode_Metric(bytes, mut at, depth)? }
+}
+
+priv fn decode_Metric(bytes: [u8], mut at: u64, depth: u64) -> Metric fails { std.json.Bad } {
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let obj = std.json.Cursor.new(raw)
+    let .Some(field) = obj.next_field()? else { fail std.json.Bad { at, field: .None, expected: "Metric tag", found: .Missing } }
+    let tag = field.key_str()?
+    let payload = field.value.raw()?
+    match tag {
+        "scalar" => .Scalar(std.json.decode_bytes<ScalarMetric>(payload)?),
+        "accumulation" => .Accumulation(std.json.decode_bytes<AccumulationMetric>(payload)?),
+        "gauge" => .Gauge(std.json.decode_bytes<GaugeMetric>(payload)?),
+        "label" => .Label(std.json.decode_bytes<LabelMetric>(payload)?),
+        "record" => .Record(std.json.decode_bytes<RecordMetric>(payload)?),
+        _ => .Unknown(tag.clone()),
+    }
+}
+
+pub enum RetentionPolicy { Age(u64), Infinite(InfiniteRetention), Unknown(str) }
+
+impl std.Json for RetentionPolicy {
+    fn absent() -> RetentionPolicy fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "RetentionPolicy", found: .Missing } }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Age(v) => put_tag(mut out, mut at, "age", v),
+            .Infinite(v) => put_tag(mut out, mut at, "infinite", v),
+            .Unknown(tag) => put_tag(mut out, mut at, tag, std.json.Value.Null),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RetentionPolicy fails { std.json.Bad } { decode_RetentionPolicy(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RetentionPolicy fails { std.json.Bad } { decode_RetentionPolicy(bytes, mut at, depth)? }
+}
+
+priv fn decode_RetentionPolicy(bytes: [u8], mut at: u64, depth: u64) -> RetentionPolicy fails { std.json.Bad } {
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let obj = std.json.Cursor.new(raw)
+    let .Some(field) = obj.next_field()? else { fail std.json.Bad { at, field: .None, expected: "RetentionPolicy tag", found: .Missing } }
+    let tag = field.key_str()?
+    let payload = field.value.raw()?
+    match tag {
+        "age" => .Age(std.json.decode_bytes<u64>(payload)?),
+        "infinite" => .Infinite(std.json.decode_bytes<InfiniteRetention>(payload)?),
+        _ => .Unknown(tag.clone()),
+    }
+}
+
+pub enum ResourceSet { Exact(str), Prefix(str), Unknown(str) }
+
+impl std.Json for ResourceSet {
+    fn absent() -> ResourceSet fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "ResourceSet", found: .Missing } }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Exact(v) => put_tag(mut out, mut at, "exact", v),
+            .Prefix(v) => put_tag(mut out, mut at, "prefix", v),
+            .Unknown(tag) => put_tag(mut out, mut at, tag, std.json.Value.Null),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ResourceSet fails { std.json.Bad } { decode_ResourceSet(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ResourceSet fails { std.json.Bad } { decode_ResourceSet(bytes, mut at, depth)? }
+}
+
+priv fn decode_ResourceSet(bytes: [u8], mut at: u64, depth: u64) -> ResourceSet fails { std.json.Bad } {
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let obj = std.json.Cursor.new(raw)
+    let .Some(field) = obj.next_field()? else { fail std.json.Bad { at, field: .None, expected: "ResourceSet tag", found: .Missing } }
+    let tag = field.key_str()?
+    let payload = field.value.raw()?
+    match tag {
+        "exact" => .Exact(std.json.decode_bytes<str>(payload)?),
+        "prefix" => .Prefix(std.json.decode_bytes<str>(payload)?),
+        _ => .Unknown(tag.clone()),
+    }
+}
+
+pub enum PrivateNet { Aws(AwsPrivateNet), Unknown(str) }
+
+impl std.Json for PrivateNet {
+    fn absent() -> PrivateNet fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "PrivateNet", found: .Missing } }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Aws(v) => put_tag(mut out, mut at, "aws", v),
+            .Unknown(tag) => put_tag(mut out, mut at, tag, std.json.Value.Null),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PrivateNet fails { std.json.Bad } { decode_PrivateNet(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PrivateNet fails { std.json.Bad } { decode_PrivateNet(bytes, mut at, depth)? }
+}
+
+priv fn decode_PrivateNet(bytes: [u8], mut at: u64, depth: u64) -> PrivateNet fails { std.json.Bad } {
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let obj = std.json.Cursor.new(raw)
+    let .Some(field) = obj.next_field()? else { fail std.json.Bad { at, field: .None, expected: "PrivateNet tag", found: .Missing } }
+    let tag = field.key_str()?
+    let payload = field.value.raw()?
+    match tag {
+        "aws" => .Aws(std.json.decode_bytes<AwsPrivateNet>(payload)?),
+        _ => .Unknown(tag.clone()),
+    }
+}
+
+pub enum PrivateNetPolicy { Aws(AwsPrivateNetPolicy), Unknown(str) }
+
+impl std.Json for PrivateNetPolicy {
+    fn absent() -> PrivateNetPolicy fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "PrivateNetPolicy", found: .Missing } }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Aws(v) => put_tag(mut out, mut at, "aws", v),
+            .Unknown(tag) => put_tag(mut out, mut at, tag, std.json.Value.Null),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PrivateNetPolicy fails { std.json.Bad } { decode_PrivateNetPolicy(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PrivateNetPolicy fails { std.json.Bad } { decode_PrivateNetPolicy(bytes, mut at, depth)? }
+}
+
+priv fn decode_PrivateNetPolicy(bytes: [u8], mut at: u64, depth: u64) -> PrivateNetPolicy fails { std.json.Bad } {
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let obj = std.json.Cursor.new(raw)
+    let .Some(field) = obj.next_field()? else { fail std.json.Bad { at, field: .None, expected: "PrivateNetPolicy tag", found: .Missing } }
+    let tag = field.key_str()?
+    let payload = field.value.raw()?
+    match tag {
+        "aws" => .Aws(std.json.decode_bytes<AwsPrivateNetPolicy>(payload)?),
+        _ => .Unknown(tag.clone()),
+    }
+}
+
+pub enum PublicNetPolicy { Cidrs(Vec<str>), Unknown(str) }
+
+impl std.Json for PublicNetPolicy {
+    fn absent() -> PublicNetPolicy fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "PublicNetPolicy", found: .Missing } }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Cidrs(v) => put_tag(mut out, mut at, "cidrs", v),
+            .Unknown(tag) => put_tag(mut out, mut at, tag, std.json.Value.Null),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PublicNetPolicy fails { std.json.Bad } { decode_PublicNetPolicy(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PublicNetPolicy fails { std.json.Bad } { decode_PublicNetPolicy(bytes, mut at, depth)? }
+}
+
+priv fn decode_PublicNetPolicy(bytes: [u8], mut at: u64, depth: u64) -> PublicNetPolicy fails { std.json.Bad } {
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let obj = std.json.Cursor.new(raw)
+    let .Some(field) = obj.next_field()? else { fail std.json.Bad { at, field: .None, expected: "PublicNetPolicy tag", found: .Missing } }
+    let tag = field.key_str()?
+    let payload = field.value.raw()?
+    match tag {
+        "cidrs" => .Cidrs(std.json.decode_bytes<Vec<str>>(payload)?),
+        _ => .Unknown(tag.clone()),
+    }
+}
+
+priv fn put_tag<T: std.Json>(mut out: [u8], mut at: u64, tag: str, value: T) {
+    std.json.put(mut out, mut at, "{")
+    std.json.put_str(mut out, mut at, tag)
+    std.json.put(mut out, mut at, ":")
+    T.to_json(value, mut out, mut at)
+    std.json.put(mut out, mut at, "}")
+}
+
+pub enum Change<T> { Unchanged, Reset, Set(T) }
+
+priv fn patch_field<T: std.Json>(mut body: str, key: str, change: Change<T>) {
+    if change is .Unchanged { return }
+    if body.len() > 1 { body.push(",") }
+    body.push(std.json.encode(key))
+    body.push(":")
+    if change is .Set(value) { body.push(std.json.encode(value)) }
+    else { body.push("null") }
+}
+
+pub struct TimestampingReconfiguration {
+    pub mode: Change<TimestampingMode> = .Unchanged,
+    pub uncapped: Change<bool> = .Unchanged,
+}
+
+pub fn TimestampingReconfiguration.json(config: TimestampingReconfiguration) -> str {
+    let body = "{"
+    patch_field(mut body, "mode", config.mode)
+    patch_field(mut body, "uncapped", config.uncapped)
+    body.push("}")
+    body
+}
+
+pub struct DeleteOnEmptyReconfiguration {
+    pub min_age_secs: Change<u64> = .Unchanged,
+}
+
+pub fn DeleteOnEmptyReconfiguration.json(config: DeleteOnEmptyReconfiguration) -> str {
+    let body = "{"
+    patch_field(mut body, "min_age_secs", config.min_age_secs)
+    body.push("}")
+    body
+}
+
+pub struct StreamReconfiguration {
+    pub storage_class: Change<str> = .Unchanged,
+    pub retention_policy: Change<RetentionPolicy> = .Unchanged,
+    pub timestamping: Change<TimestampingReconfiguration> = .Unchanged,
+    pub delete_on_empty: Change<DeleteOnEmptyReconfiguration> = .Unchanged,
+}
+
+pub fn StreamReconfiguration.validate(config: StreamReconfiguration) fails { s2.errors.S2Error } {
+    if config.retention_policy is .Set(value) {
+        StreamConfig { retention_policy: .Some(value.clone()) }.validate()?
+    }
+}
+
+pub fn StreamReconfiguration.json(config: StreamReconfiguration) -> str {
+    let body = "{"
+    patch_field(mut body, "storage_class", config.storage_class)
+    patch_field(mut body, "retention_policy", config.retention_policy)
+    if config.timestamping is .Set(value) {
+        if body.len() > 1 { body.push(",") }
+        body.push("\"timestamping\":")
+        body.push(value.json())
+    } else if config.timestamping is .Reset { patch_field(mut body, "timestamping", Change<str>.Reset) }
+    if config.delete_on_empty is .Set(value) {
+        if body.len() > 1 { body.push(",") }
+        body.push("\"delete_on_empty\":")
+        body.push(value.json())
+    } else if config.delete_on_empty is .Reset { patch_field(mut body, "delete_on_empty", Change<str>.Reset) }
+    body.push("}")
+    body
+}
+
+pub struct BasinReconfiguration {
+    pub create_stream_on_append: Change<bool> = .Unchanged,
+    pub create_stream_on_read: Change<bool> = .Unchanged,
+    pub default_stream_config: Change<StreamReconfiguration> = .Unchanged,
+    pub stream_cipher: Change<EncryptionAlgorithm> = .Unchanged,
+}
+
+pub fn BasinReconfiguration.json(config: BasinReconfiguration) -> str {
+    let body = "{"
+    patch_field(mut body, "create_stream_on_append", config.create_stream_on_append)
+    patch_field(mut body, "create_stream_on_read", config.create_stream_on_read)
+    if config.default_stream_config is .Set(value) {
+        if body.len() > 1 { body.push(",") }
+        body.push("\"default_stream_config\":")
+        body.push(value.json())
+    } else if config.default_stream_config is .Reset { patch_field(mut body, "default_stream_config", Change<str>.Reset) }
+    patch_field(mut body, "stream_cipher", config.stream_cipher)
+    body.push("}")
+    body
+}
+
+pub struct ListOptions {
+    pub prefix: Option<str> = .None,
+    pub start_after: Option<str> = .None,
+    pub limit: Option<u64> = .None,
+}
+
+pub struct MetricsOptions {
+    pub start: Option<u32> = .None,
+    pub end: Option<u32> = .None,
+    pub interval: Option<TimeseriesInterval> = .None,
+}

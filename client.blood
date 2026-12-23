@@ -1,0 +1,561 @@
+namespace s2
+
+pub linear struct S2Client {
+    priv config: s2.endpoints.ClientConfig,
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub linear struct S2Basin {
+    priv client: S2Client,
+    priv name: str,
+    priv route: s2.transport.Route,
+}
+
+pub linear struct S2Stream {
+    priv client: S2Client,
+    priv basin: str,
+    priv name: str,
+    priv route: s2.transport.Route,
+}
+
+pub fn S2Client.new(token: str, endpoints: s2.endpoints.Endpoints = s2.endpoints.Endpoints.defaults(), settings: s2.retry.ClientSettings = s2.retry.ClientSettings {}) -> S2Client fails { s2.errors.S2Error } {
+    new_client(s2.endpoints.ClientConfig.with_settings(token, endpoints, settings)?)
+}
+
+pub fn S2Client.from_env() -> S2Client needs { std.sys.Env } fails { s2.errors.S2Error } {
+    new_client(s2.endpoints.ClientConfig.from_env()?)
+}
+
+priv fn new_client(move config: s2.endpoints.ClientConfig) -> S2Client {
+    S2Client { config: move config, flag: std.sync.Shared.new_atomic(false) }
+}
+
+priv fn S2Client.share(c: S2Client) -> S2Client {
+    S2Client { config: c.config.clone(), flag: c.flag.share() }
+}
+
+pub fn S2Client.close(c: S2Client) { s2.transport.shutdown(c.flag) }
+
+pub fn S2Client.release(move c: S2Client) {
+    let S2Client { config: _, flag } = move c
+    std.sync.Shared.release_atomic(move flag)
+}
+
+pub fn S2Basin.release(move b: S2Basin) {
+    let S2Basin { client, name: _, route: _ } = move b
+    S2Client.release(move client)
+}
+pub fn S2Stream.release(move s: S2Stream) {
+    let S2Stream { client, basin: _, name: _, route: _ } = move s
+    S2Client.release(move client)
+}
+
+pub fn S2Client.basin(c: S2Client, name: str) -> S2Basin fails { s2.errors.S2Error } {
+    let basin = s2.names.BasinName.new(name)?
+    let endpoint = c.config.endpoints.for_basin(basin)
+    S2Basin { client: c.share(), name: name.clone(), route: s2.transport.Route { origin: endpoint.origin.clone(), basin: endpoint.basin_header.clone() } }
+}
+
+pub fn S2Basin.stream(b: S2Basin, name: str, encryption_key: Option<s2.keys.EncryptionKey> = .None, config: Option<s2.types.StreamConfig> = .None) -> S2Stream fails { s2.errors.S2Error } {
+    let route = b.route.clone()
+    if encryption_key is .Some(key) { route.encryption_key = .Some(key.header_value().to_owned()) }
+    if config is .Some(value) {
+        value.validate()?
+        let encoded = std.json.encode(value)
+        s2.transport.validate_stream_config_header(encoded)?
+        route.stream_config = .Some(move encoded)
+    }
+    S2Stream { client: b.client.share(), basin: b.name.clone(), name: name.clone(), route: move route }
+}
+
+priv fn S2Client.route(c: S2Client) -> s2.transport.Route { s2.transport.Route { origin: c.config.endpoints.account_origin() } }
+
+priv fn segment(value: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+priv fn context(operation: str, read_only: bool) -> s2.errors.Context {
+    s2.errors.Context { operation: operation.clone(), read_only }
+}
+
+priv fn S2Basin.context(b: S2Basin, operation: str, read_only: bool) -> s2.errors.Context {
+    s2.errors.Context { operation: operation.clone(), basin: .Some(b.name.clone()), read_only }
+}
+
+priv fn S2Stream.context(s: S2Stream, operation: str, read_only: bool) -> s2.errors.Context {
+    s2.errors.Context { operation: operation.clone(), basin: .Some(s.basin.clone()), stream: .Some(s.name.clone()), read_only }
+}
+
+priv fn list_path(base: str, options: s2.types.ListOptions) -> str {
+    let path = base.clone()
+    if options.prefix is .Some(v) { param(mut path, "prefix", v) }
+    if options.start_after is .Some(v) { param(mut path, "start_after", v) }
+    if options.limit is .Some(n) { param(mut path, "limit", "$n") }
+    path
+}
+
+priv fn param(mut path: str, key: str, value: str) {
+    let out = ""
+    std.url.push_with_query(mut out, path, key, value)
+    path = out
+}
+
+priv fn metrics_path(base: str, set: str, options: s2.types.MetricsOptions) -> str {
+    let path = base.clone()
+    param(mut path, "set", set)
+    if options.start is .Some(n) { param(mut path, "start", "$n") }
+    if options.end is .Some(n) { param(mut path, "end", "$n") }
+    if options.interval is .Some(v) {
+        let name = match v { .Minute => "minute", .Hour => "hour", .Day => "day", .Unknown(raw) => raw.clone() }
+        param(mut path, "interval", name)
+    }
+    path
+}
+
+priv fn S2Client.call(c: S2Client, route: s2.transport.Route, method: http.Method, path: str, ctx: s2.errors.Context,
+    body: Option<str> = .None, safety: s2.retry.RetrySafety = .Repeatable, token: bool = false, absent: Option<str> = .None)
+    -> http.ClientResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+{
+    s2.transport.check_open(c.flag, ctx)?
+    let req = s2.transport.request(c.config, route, method, path, 1)?
+    if body is .Some(data) { req.body = .Json { data: data.clone() } }
+    if token {
+        let value = s2.transport.request_token()?
+        req.headers.append("s2-request-token", value) catch { _ => fail s2.transport.protocol(ctx, "invalid request token") }
+    }
+    s2.transport.execute(c.config, c.flag, req, ctx, safety, absent)?
+}
+
+priv fn S2Client.call_json<T: std.Json>(c: S2Client, route: s2.transport.Route, method: http.Method, path: str, ctx: s2.errors.Context,
+    body: Option<str> = .None, safety: s2.retry.RetrySafety = .Repeatable, token: bool = false)
+    -> T needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+{
+    s2.transport.json<T>(c.call(route, method, path, ctx, body, safety, token)?, ctx)?
+}
+
+priv fn basin_path(name: str) -> str fails { s2.errors.S2Error } {
+    let _ = s2.names.BasinName.new(name)?
+    "/basins/$name"
+}
+
+priv fn stream_path(name: str) -> str { "/streams/${segment(name)}" }
+
+pub fn S2Client.list_basins(c: S2Client, options: s2.types.ListOptions = s2.types.ListOptions {}) -> s2.types.ListBasinsResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let ctx = context("list_basins", true)
+    let result = c.call_json<s2.types.ListBasinsResponse>(c.route(), .Get, list_path("/basins", options), ctx)?
+    if result.has_more && result.basins.is_empty() { fail s2.transport.protocol(ctx, "empty page marked has_more") }
+    result
+}
+
+pub fn S2Client.list_access_tokens(c: S2Client, options: s2.types.ListOptions = s2.types.ListOptions {}) -> s2.types.ListAccessTokensResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let ctx = context("list_access_tokens", true)
+    let result = c.call_json<s2.types.ListAccessTokensResponse>(c.route(), .Get, list_path("/access-tokens", options), ctx)?
+    if result.has_more && result.access_tokens.is_empty() { fail s2.transport.protocol(ctx, "empty page marked has_more") }
+    result
+}
+
+pub fn S2Client.list_network_policies(c: S2Client, options: s2.types.ListOptions = s2.types.ListOptions {}) -> s2.types.ListNetworkPoliciesResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let ctx = context("list_network_policies", true)
+    let result = c.call_json<s2.types.ListNetworkPoliciesResponse>(c.route(), .Get, list_path("/network-policies", options), ctx)?
+    if result.has_more && result.network_policies.is_empty() { fail s2.transport.protocol(ctx, "empty page marked has_more") }
+    result
+}
+
+pub fn S2Basin.list_streams(b: S2Basin, options: s2.types.ListOptions = s2.types.ListOptions {}) -> s2.types.ListStreamsResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let ctx = b.context("list_streams", true)
+    let result = b.client.call_json<s2.types.ListStreamsResponse>(b.route, .Get, list_path("/streams", options), ctx)?
+    if result.has_more && result.streams.is_empty() { fail s2.transport.protocol(ctx, "empty page marked has_more") }
+    result
+}
+
+pub fn S2Client.create_basin(c: S2Client, request: s2.types.CreateBasinRequest) -> s2.types.BasinInfo needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let _ = s2.names.BasinName.new(request.basin)?
+    if request.config is .Some(config) && config.default_stream_config is .Some(stream) { stream.validate()? }
+    c.call_json<s2.types.BasinInfo>(c.route(), .Post, "/basins", context("create_basin", false), .Some(std.json.encode(request)), .Repeatable, true)?
+}
+
+pub fn S2Client.get_basin_config(c: S2Client, name: str) -> s2.types.BasinConfig needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    c.call_json<s2.types.BasinConfig>(c.route(), .Get, basin_path(name)?, context("get_basin_config", true))?
+}
+
+pub fn S2Client.reconfigure_basin(c: S2Client, name: str, config: s2.types.BasinReconfiguration) -> s2.types.BasinConfig needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    if config.default_stream_config is .Set(stream) { stream.validate()? }
+    c.call_json<s2.types.BasinConfig>(c.route(), .Patch, basin_path(name)?, context("reconfigure_basin", false), .Some(config.json()))?
+}
+
+pub fn S2Client.delete_basin(c: S2Client, name: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let _ = c.call(c.route(), .Delete, basin_path(name)?, context("delete_basin", false), .None, .Repeatable, false, .Some("basin_not_found"))?
+}
+
+pub fn S2Basin.create_stream(b: S2Basin, request: s2.types.CreateStreamRequest) -> s2.types.StreamInfo needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    if request.config is .Some(config) { config.validate()? }
+    b.client.call_json<s2.types.StreamInfo>(b.route, .Post, "/streams", b.context("create_stream", false), .Some(std.json.encode(request)), .Repeatable, true)?
+}
+
+pub fn S2Basin.get_stream_config(b: S2Basin, name: str) -> s2.types.StreamConfig needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    b.client.call_json<s2.types.StreamConfig>(b.route, .Get, stream_path(name), b.context("get_stream_config", true))?
+}
+
+pub fn S2Basin.reconfigure_stream(b: S2Basin, name: str, config: s2.types.StreamReconfiguration) -> s2.types.StreamConfig needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    config.validate()?
+    b.client.call_json<s2.types.StreamConfig>(b.route, .Patch, stream_path(name), b.context("reconfigure_stream", false), .Some(config.json()))?
+}
+
+pub fn S2Basin.delete_stream(b: S2Basin, name: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let _ = b.client.call(b.route, .Delete, stream_path(name), b.context("delete_stream", false), .None, .Repeatable, false, .Some("stream_not_found"))?
+}
+
+pub fn S2Client.issue_access_token(c: S2Client, request: s2.types.IssueAccessTokenRequest) -> s2.types.IssueAccessTokenResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    if request.scope.basins is .Some(.Unknown(_)) || request.scope.streams is .Some(.Unknown(_)) || request.scope.access_tokens is .Some(.Unknown(_)) {
+        fail s2.errors.validation("issue access token", "unknown resource scope")
+    }
+    c.call_json<s2.types.IssueAccessTokenResponse>(c.route(), .Post, "/access-tokens", context("issue_access_token", false), .Some(std.json.encode(request)), .NonIdempotent)?
+}
+
+pub fn S2Client.create_network_policy(c: S2Client, request: s2.types.CreateNetworkPolicyRequest) -> s2.types.NetworkPolicyInfo needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    if request.policy.private_net is .Some(.Unknown(_)) || request.policy.public_net is .Some(.Unknown(_)) {
+        fail s2.errors.validation("create network policy", "unknown network policy variant")
+    }
+    c.call_json<s2.types.NetworkPolicyInfo>(c.route(), .Post, "/network-policies", context("create_network_policy", false), .Some(std.json.encode(request)), .NonIdempotent)?
+}
+
+pub fn S2Client.get_network_policy(c: S2Client, id: str) -> s2.types.NetworkPolicyInfo needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    c.call_json<s2.types.NetworkPolicyInfo>(c.route(), .Get, "/network-policies/${segment(id)}", context("get_network_policy", true))?
+}
+
+pub fn S2Client.revoke_access_token(c: S2Client, id: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let _ = c.call(c.route(), .Delete, "/access-tokens/${segment(id)}", context("revoke_access_token", false), .None, .Repeatable, false, .Some("access_token_not_found"))?
+}
+
+pub fn S2Client.delete_network_policy(c: S2Client, id: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let _ = c.call(c.route(), .Delete, "/network-policies/${segment(id)}", context("delete_network_policy", false), .None, .Repeatable, false, .Some("network_policy_not_found"))?
+}
+
+pub fn S2Client.account_metrics(c: S2Client, set: s2.types.AccountMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}, token_ids: [str] = []) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let path = metrics_path("/metrics", set.wire(), options)
+    for id in token_ids { param(mut path, "token_id", id) }
+    c.call_json<s2.types.MetricSetResponse>(c.route(), .Get, path, context("account_metrics", true))?
+}
+
+pub fn S2Client.basin_metrics(c: S2Client, basin: str, set: s2.types.BasinMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let _ = s2.names.BasinName.new(basin)?
+    let path = metrics_path("/metrics/$basin", set.wire(), options)
+    c.call_json<s2.types.MetricSetResponse>(c.route(), .Get, path, context("basin_metrics", true))?
+}
+
+pub fn S2Client.stream_metrics(c: S2Client, basin: str, stream: str, set: s2.types.StreamMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let _ = s2.names.BasinName.new(basin)?
+    let path = metrics_path("/metrics/$basin/${segment(stream)}", set.wire(), options)
+    c.call_json<s2.types.MetricSetResponse>(c.route(), .Get, path, context("stream_metrics", true))?
+}
+
+@derive(std.Json)
+priv struct WireRecord {
+    pub body: str = "",
+    pub headers: Vec<Vec<str>> = [],
+    pub timestamp: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct WireAppend {
+    pub records: Vec<WireRecord>,
+    pub match_seq_num: Option<u64>,
+    pub fencing_token: Option<str>,
+}
+
+@derive(std.Json)
+priv struct WireSequenced {
+    pub body: str = "",
+    pub headers: Vec<Vec<str>> = [],
+    pub timestamp: u64,
+    pub seq_num: u64,
+}
+
+@derive(std.Json)
+priv struct WireReadBatch {
+    pub records: Vec<WireSequenced>,
+    pub tail: Option<s2.StreamPosition>,
+}
+
+priv fn S2Stream.request(s: S2Stream, method: http.Method, path: str, key: bool) -> http.ClientRequest fails { s2.errors.S2Error } {
+    let route = s.route.clone()
+    if !key { route.encryption_key = .None }
+    let req = s2.transport.request(s.client.config, route, method, path, 1)?
+    if key {
+        req.headers.append("s2-format", "base64") catch { _ => fail s2.errors.validation("construct request", "invalid s2-format") }
+    }
+    req
+}
+
+priv fn S2Stream.records_path(s: S2Stream) -> str { "${stream_path(s.name)}/records" }
+
+pub fn S2Stream.check_tail(s: S2Stream) -> s2.StreamPosition needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let ctx = s.context("check_tail", true)
+    let req = s.request(.Get, "${s.records_path()}/tail", false)?
+    let response = s2.transport.execute(s.client.config, s.client.flag, req, ctx, .Repeatable, .None)?
+    s2.transport.json<s2.types.TailResponse>(response, ctx)?.tail.clone()
+}
+
+pub fn S2Stream.append(s: S2Stream, batch: s2.records.AppendBatch) -> s2.proto.AppendAck needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let ctx = s.context("append", false)
+    s2.transport.check_open(s.client.flag, ctx)?
+    let records: Vec<WireRecord> = []
+    for record in batch.records() {
+        let headers: Vec<Vec<str>> = []
+        for header in record.headers() {
+            headers.push([std.enc.base64_str(header.name, .Standard), std.enc.base64_str(header.value, .Standard)])
+        }
+        records.push(WireRecord { body: std.enc.base64_str(record.body(), .Standard), headers: move headers, timestamp: record.timestamp() })
+    }
+    let payload = WireAppend { records: move records, match_seq_num: batch.match_seq_num(), fencing_token: batch.fencing_token() }
+    let req = s.request(.Post, s.records_path(), true)?
+    req.body = .Json { data: std.json.encode(payload) }
+    let policy = s.client.config.settings().retry.append_retry_policy.clone()
+    let response = s2.transport.execute(s.client.config, s.client.flag, req, ctx, .Append { policy, in_flight: true }, .None)?
+    let ack = s2.transport.json<s2.proto.AppendAck>(response, ctx)?
+    s2.acks.validate_unary(ack, s2.acks.BatchExpectation.from_batch(batch), ctx)?
+    ack
+}
+
+priv fn decode_base64(value: str, ctx: s2.errors.Context) -> Vec<u8> fails { s2.errors.S2Error } {
+    std.enc.base64_decode_vec(value, .Standard) catch { _ => fail s2.transport.protocol(ctx, "invalid base64 record data") }
+}
+
+pub fn S2Stream.read(s: S2Stream, query: s2.read_session.Query, policy: s2.read_session.RetryPolicy = .Budgeted) -> s2.proto.ReadBatch needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    query.validate()?
+    let ctx = s.context("read", true)
+    let path = s.records_path()
+    query.append_to(mut path)
+    let req = s.request(.Get, path, true)?
+    if query.stop.wait is .Some(wait) {
+        req.timeout.total_ms += wait * 1000
+        req.timeout.headers_ms += wait * 1000
+        req.timeout.idle_ms += wait * 1000
+    }
+    let response = s2.transport.execute(s.client.config, s.client.flag, req, ctx, .Repeatable, .None, policy is .Unbounded)?
+    let wire = s2.transport.json<WireReadBatch>(response, ctx)?
+    let records: Vec<s2.records.SequencedRecord> = []
+    for record in wire.records {
+        let headers: Vec<s2.records.Header> = []
+        for pair in record.headers {
+            if pair.len() != 2 { fail s2.transport.protocol(ctx, "record header must be a name-value pair") }
+            headers.push(s2.records.Header { name: decode_base64(pair[0], ctx)?, value: decode_base64(pair[1], ctx)? })
+        }
+        records.push(s2.records.SequencedRecord { position: s2.StreamPosition { seq_num: record.seq_num, timestamp: record.timestamp },
+            body: decode_base64(record.body, ctx)?, headers: move headers })
+    }
+    s2.proto.ReadBatch { records: move records, tail: wire.tail.clone() }
+}
+
+pub linear struct LiveAppendSession {
+    pub session: s2.append_session.AppendSession,
+    priv wire: s2.transport.SessionWire,
+}
+
+pub linear struct LiveProducer {
+    pub producer: s2.producer.Producer,
+    priv wire: s2.transport.SessionWire,
+}
+
+pub linear struct LiveReadSession {
+    pub session: s2.read_session.ReadSession,
+    priv wire: s2.transport.SessionWire,
+    priv request: u64 = 0,
+    priv reading: bool = false,
+}
+
+priv fn S2Stream.wire(s: S2Stream, ctx: s2.errors.Context) -> s2.transport.SessionWire {
+    s2.transport.SessionWire.new(s.client.config, s.client.flag, s.route, s.records_path(), ctx)
+}
+
+priv fn S2Stream.append_defaults(s: S2Stream) -> s2.append_session.Config {
+    let settings = s.client.config.settings()
+    s2.append_session.Config { retry: settings.retry.clone(), connection_timeout: settings.connection_timeout,
+        request_timeout: settings.request_timeout }
+}
+
+pub fn S2Stream.append_session(s: S2Stream, config: Option<s2.append_session.Config> = .None) -> LiveAppendSession fails { s2.errors.S2Error } {
+    let ctx = s.context("append_session", false)
+    s2.transport.check_open(s.client.flag, ctx)?
+    let options = config ?? s.append_defaults()
+    let session = s2.append_session.AppendSession.new(options, ctx)?
+    let wire = s.wire(ctx)
+    wire.set_timeouts(options.connection_timeout, options.request_timeout)
+    LiveAppendSession { session: move session, wire: move wire }
+}
+
+pub fn S2Stream.producer(s: S2Stream, batching: s2.records.BatchingConfig, config: Option<s2.append_session.Config> = .None) -> LiveProducer fails { s2.errors.S2Error } {
+    let ctx = s.context("producer", false)
+    s2.transport.check_open(s.client.flag, ctx)?
+    let options = config ?? s.append_defaults()
+    let producer = s2.producer.Producer.new(batching, options, ctx)?
+    let wire = s.wire(ctx)
+    wire.set_timeouts(options.connection_timeout, options.request_timeout)
+    LiveProducer { producer: move producer, wire: move wire }
+}
+
+pub fn S2Stream.read_session(s: S2Stream, query: s2.read_session.Query, policy: s2.read_session.RetryPolicy = .Budgeted) -> LiveReadSession fails { s2.errors.S2Error } {
+    let ctx = s.context("read_session", true)
+    s2.transport.check_open(s.client.flag, ctx)?
+    let settings = s.client.config.settings()
+    let config = s2.read_session.Config { retry: settings.retry.clone(), connection_timeout: settings.connection_timeout,
+        request_timeout: settings.request_timeout, retry_policy: policy.clone() }
+    let session = s2.read_session.ReadSession.new(query, config, ctx)?
+    LiveReadSession { session: move session, wire: s.wire(ctx) }
+}
+
+priv fn jitter() -> f64 needs { std.sys.Random } {
+    if (try std.sys.Random.bytes(1)).ok() is .Some(bytes) && !bytes.is_empty() { return bytes[0].to_f64() / 255.0 }
+    0.0
+}
+
+priv fn apply_append(mut wire: s2.transport.SessionWire, action: s2.append_session.Action) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { s2.errors.S2Error } {
+    match action {
+        .Open { attempt, .. } => { wire.open(.Post, .None, attempt)?; true },
+        .Send(batch) => { wire.send(batch)?; false },
+        .HalfClose => { wire.half_close()?; false },
+        .Reset => { wire.reset(); false },
+        .Retire => { wire.retire(); false },
+    }
+}
+
+pub fn LiveAppendSession.drive(mut live: LiveAppendSession, budget_ms: u64 = 20) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if live.wire.client_is_closed() {
+        live.session.client_closed()
+        live.wire.reset()
+        return
+    }
+    let now = s2.transport.now_seconds()
+    live.session.advance(now, jitter())
+    if live.session.next_action(now) is .Some(action) {
+        match (try apply_append(mut live.wire, action)) {
+            .Ok(connected) => if connected { live.session.connected(s2.transport.now_seconds()) },
+            .Err(error) => {
+                live.wire.reset()
+                live.session.attempt_error(error, s2.transport.now_seconds(), jitter(), .None)
+            },
+        }
+        if !(action is .Send(_)) { return }
+    }
+    let event = live.wire.poll(budget_ms)
+    let now = s2.transport.now_seconds()
+    match event {
+        .Established => live.session.establish(now),
+        .Message(message) => match (try s2.proto.decode_append_ack(message.payload)) {
+            .Ok(ack) => live.session.ack(ack, message.reconnect_advised, now),
+            .Err(_) => {
+                live.wire.reset()
+                live.session.attempt_error(live.wire.bad_message(), now, jitter(), .None)
+            },
+        },
+        .End(end) => { live.wire.reset(); live.session.response_end(end, now, jitter()) },
+        .Failure { error, retry_after_ms } => { live.wire.reset(); live.session.attempt_error(error, now, jitter(), retry_after_ms) },
+        .Pending => (),
+    }
+}
+
+pub fn LiveProducer.drive(mut live: LiveProducer, budget_ms: u64 = 20) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { s2.errors.S2Error } {
+    if live.wire.client_is_closed() {
+        live.producer.client_closed()
+        live.wire.reset()
+        return
+    }
+    let now = s2.transport.now_seconds()
+    live.producer.advance(now, jitter())?
+    if live.producer.next_action(now) is .Some(action) {
+        match (try apply_append(mut live.wire, action)) {
+            .Ok(connected) => if connected { live.producer.connected(s2.transport.now_seconds()) },
+            .Err(error) => {
+                live.wire.reset()
+                live.producer.attempt_error(error, s2.transport.now_seconds(), jitter(), .None)
+            },
+        }
+        if !(action is .Send(_)) { return }
+    }
+    let event = live.wire.poll(budget_ms)
+    let now = s2.transport.now_seconds()
+    match event {
+        .Established => live.producer.establish(now),
+        .Message(message) => match (try s2.proto.decode_append_ack(message.payload)) {
+            .Ok(ack) => live.producer.ack(ack, message.reconnect_advised, now),
+            .Err(_) => {
+                live.wire.reset()
+                live.producer.attempt_error(live.wire.bad_message(), now, jitter(), .None)
+            },
+        },
+        .End(end) => { live.wire.reset(); live.producer.response_end(end, now, jitter()) },
+        .Failure { error, retry_after_ms } => { live.wire.reset(); live.producer.attempt_error(error, now, jitter(), retry_after_ms) },
+        .Pending => (),
+    }
+}
+
+pub fn LiveReadSession.drive(mut live: LiveReadSession, budget_ms: u64 = 20) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if live.wire.client_is_closed() {
+        live.session.client_closed()
+        live.wire.reset()
+        return
+    }
+    let now = s2.transport.now_seconds()
+    live.session.advance(now, jitter())
+    if live.session.next_action(now) is .Some(action) {
+        match action {
+            .Open { request, attempt, query, .. } => {
+                live.request = request
+                match (try live.wire.open(.Get, .Some(query.clone()), attempt)) {
+                    .Ok(_) => { live.session.connected(request, s2.transport.now_seconds()); live.reading = true },
+                    .Err(error) => live.session.attempt_error(request, error, s2.transport.now_seconds(), jitter(), .None),
+                }
+                return
+            },
+            .Read(_) => { live.reading = true },
+            .PauseRead(_) => { live.reading = false; return },
+            .Reset(_) => { live.reading = false; live.wire.reset(); return },
+            .Retire(_) => { live.wire.retire(); return },
+        }
+    }
+    if !live.reading { return }
+    let event = live.wire.poll(budget_ms)
+    let now = s2.transport.now_seconds()
+    let request = live.request
+    match event {
+        .Established => { live.reading = false; live.session.establish(request) },
+        .Message(message) => {
+            live.reading = false
+            match (try s2.proto.decode_read_batch(message.payload)) {
+                .Ok(batch) => { let _ = live.session.receive(request, batch.clone(), message.reconnect_advised, now) },
+                .Err(_) => {
+                    live.wire.reset()
+                    live.session.attempt_error(request, live.wire.bad_message(), now, jitter(), .None)
+                },
+            }
+        },
+        .End(end) => {
+            live.reading = false
+            live.wire.reset()
+            let _ = live.session.response_end(request, end, now, jitter())
+        },
+        .Failure { error, retry_after_ms } => {
+            live.reading = false
+            live.wire.reset()
+            live.session.attempt_error(request, error, now, jitter(), retry_after_ms)
+        },
+        .Pending => (),
+    }
+}
+
+pub fn LiveAppendSession.release(move live: LiveAppendSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveAppendSession { wire, session: _, .. } = move live
+    s2.transport.SessionWire.release(move wire)
+}
+
+pub fn LiveProducer.release(move live: LiveProducer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveProducer { wire, producer: _, .. } = move live
+    s2.transport.SessionWire.release(move wire)
+}
+
+pub fn LiveReadSession.release(move live: LiveReadSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveReadSession { wire, session: _, .. } = move live
+    s2.transport.SessionWire.release(move wire)
+}

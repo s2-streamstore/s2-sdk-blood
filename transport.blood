@@ -1,0 +1,198 @@
+namespace s2.transport
+
+pub const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024
+
+pub struct Route {
+    pub origin: str,
+    pub basin: Option<str> = .None,
+    pub encryption_key: Option<str> = .None,
+    pub stream_config: Option<str> = .None,
+}
+
+pub fn encoding(compression: s2.retry.Compression) -> str {
+    match compression { .None => "identity", .Gzip => "gzip", .Zstd => "zstd" }
+}
+
+pub fn request(config: s2.endpoints.ClientConfig, route: Route, method: http.Method, path: str, attempt: u64)
+    -> http.ClientRequest fails { s2.errors.S2Error }
+{
+    let req = http.ClientRequest.new(method, "${route.origin}/v1$path")
+    let settings = config.settings()
+    req.timeout = http.ClientTimeout {
+        connect_ms: milliseconds(settings.connection_timeout),
+        headers_ms: milliseconds(settings.request_timeout),
+        idle_ms: milliseconds(settings.request_timeout),
+        total_ms: milliseconds(settings.request_timeout),
+    }
+    req.max_response_bytes = MAX_RESPONSE_BYTES
+    try {
+        req.headers.append("authorization", config.authorization())?
+        req.headers.append("user-agent", "s2-sdk-blood/0.1.0")?
+        req.headers.append("s2-attempt", "$attempt")?
+        req.headers.append("accept-encoding", encoding(settings.compression))?
+        if route.basin is .Some(value) { req.headers.append("s2-basin", value)? }
+        if route.encryption_key is .Some(value) { req.headers.append("s2-encryption-key", value)? }
+        if route.stream_config is .Some(value) { req.headers.append("s2-stream-config", value)? }
+    } catch {
+        _ => fail s2.errors.validation("construct request", "invalid HTTP header")
+    }
+    req
+}
+
+priv fn milliseconds(seconds: f64) -> u64 { std.num.min((seconds * 1000.0).ceil(), 9_000_000_000_000.0).to_u64() }
+
+pub fn protocol(context: s2.errors.Context, message: str) -> s2.errors.S2Error {
+    .ProtocolError { context: context.clone(), message: message.clone() }
+}
+
+pub fn validate_stream_config_header(value: str) fails { s2.errors.S2Error } {
+    let headers = http.ClientHeaders.new()
+    headers.append("s2-stream-config", value) catch { _ => fail s2.errors.validation("configure stream", "invalid stream configuration header") }
+}
+
+pub fn retry_after(headers: http.ClientHeaders) -> Option<u64> {
+    let values = headers.get_all("retry-after-ms")
+    s2.retry.parse_retry_after_ms(values)
+}
+
+pub fn decoded_body(response: http.ClientResponse, compression: s2.retry.Compression, context: s2.errors.Context) -> Vec<u8> fails { s2.errors.S2Error } {
+    let values = response.headers.get_all("content-encoding")
+    if values.len() == 0 { return response.body.clone() }
+    let value = values[0]
+    if values.len() == 1 {
+        if std.text.eq_ignore_ascii_case(value, "identity") { return response.body.clone() }
+        if std.text.eq_ignore_ascii_case(value, encoding(compression)) {
+            match compression {
+                .None => (),
+                .Gzip => return std.compress.gzip.decompress(response.body, MAX_RESPONSE_BYTES) catch {
+                    _ => fail protocol(context, "invalid or oversized gzip HTTP response")
+                },
+                .Zstd => return std.compress.zstd.decompress(response.body, MAX_RESPONSE_BYTES) catch {
+                    _ => fail protocol(context, "invalid or oversized zstd HTTP response")
+                },
+            }
+        }
+    }
+    fail protocol(context, "unexpected HTTP content encoding")
+}
+
+pub fn response_error(response: http.ClientResponse, compression: s2.retry.Compression, context: s2.errors.Context) -> s2.errors.S2Error {
+    if (try decoded_body(response, compression, context)).ok() is .Some(body) {
+        return s2.errors.from_http_response(context, response.status, body)
+    }
+    s2.errors.from_http_response(context, response.status, "")
+}
+
+priv fn client_error(error: http.ClientError, compression: s2.retry.Compression, context: s2.errors.Context) -> s2.errors.S2Error {
+    match error {
+        .Response { status, headers, body, .. } => {
+            if status >= 300 {
+                let response = http.ClientResponse { status, headers: headers.clone(), body: body.clone() }
+                response_error(response, compression, context)
+            } else { protocol(context, "invalid HTTP response") }
+        },
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Tls { .. } | .Timeout { phase: .Connect } =>
+                .ConnectError { context: context.clone(), message: "HTTP connection failed" },
+            .Timeout { .. } => .TimeoutError { context: context.clone(), message: "HTTP request timed out" },
+            .Cancelled => .AbortedError { context: context.clone() },
+            .Transport { .. } | .BodyRead { .. } =>
+                .ConnectionLostError { context: context.clone(), unprocessed: false, message: "HTTP request or response interrupted" },
+            _ => protocol(context, "HTTP request rejected"),
+        },
+    }
+}
+
+pub fn closed(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    flag.with(|value| value.load(.Acquire))
+}
+
+pub fn shutdown(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    flag.with(|value| value.store(true, .Release))
+}
+
+pub fn check_open(flag: std.sync.Shared<std.sync.Atomic<bool>>, context: s2.errors.Context) fails { s2.errors.S2Error } {
+    if closed(flag) { fail s2.errors.S2Error.ClientClosedError { context: context.clone() } }
+}
+
+pub fn request_token() -> str needs { std.sys.Random } fails { s2.errors.S2Error } {
+    let bytes = std.sys.Random.bytes(16) catch {
+        _ => fail s2.errors.S2Error.ConnectError { context: s2.errors.Context { operation: "create resource" }, message: "could not generate a request token" }
+    }
+    std.enc.hex_str(bytes)
+}
+
+priv fn encode_request(mut req: http.ClientRequest, compression: s2.retry.Compression) fails { s2.errors.S2Error } {
+    let .Json(json) = req.body else { return }
+    if json.len() < s2.s2s.MIN_COMPRESS_BYTES || compression is .None { return }
+    let bytes = match compression {
+        .Gzip => std.compress.gzip.compress(json),
+        .Zstd => std.compress.zstd.compress(json),
+        .None => [],
+    }
+    if bytes.len() >= json.len() { return }
+    req.headers.set("content-type", "application/json") catch { _ => fail s2.errors.validation("construct request", "invalid Content-Type") }
+    req.headers.set("content-encoding", encoding(compression)) catch { _ => fail s2.errors.validation("construct request", "invalid Content-Encoding") }
+    req.body = .Bytes(bytes)
+}
+
+pub fn execute(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync.Atomic<bool>>, base: http.ClientRequest,
+    context: s2.errors.Context, safety: s2.retry.RetrySafety, absent_code: Option<str>, unbounded: bool = false)
+    -> http.ClientResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+{
+    check_open(flag, context)?
+    let settings = config.settings()
+    let base_req = base.clone()
+    encode_request(mut base_req, settings.compression)?
+    let ctx = context.clone()
+    let uncertain = false
+    loop {
+        let req = base_req.clone()
+        let n = ctx.attempts
+        req.headers.set("s2-attempt", "$n") catch { _ => fail protocol(ctx, "invalid attempt header") }
+        let outcome = try http.Client.execute(req)
+        if closed(flag) {
+            fail s2.errors.S2Error.AbortedError { context: ctx.clone() }
+        }
+        let after: Option<u64> = .None
+        let error = match outcome {
+            .Ok(response) => {
+                if response.is_ok() {
+                    let decoded = decoded_body(response, settings.compression, ctx)?
+                    let result = response.clone()
+                    result.body = move decoded
+                    return move result
+                }
+                after = retry_after(response.headers)
+                response_error(response, settings.compression, ctx)
+            },
+            .Err(error) => {
+                if error is .Response { headers, .. } { after = retry_after(headers) }
+                client_error(error, settings.compression, ctx)
+            },
+        }
+        if error.server_error() is .Some(server) && server.status == 404 && absent_code.is_some() && server.code == absent_code {
+            return http.ClientResponse { status: 204 }
+        }
+        if !(if unbounded { error.is_retryable() } else { settings.retry.should_retry(n, safety, error) }) {
+            if safety is .Append { .. } { fail error.finish_append(uncertain) }
+            fail error
+        }
+        uncertain = uncertain || !error.has_no_side_effects()
+        let random = (try std.sys.Random.bytes(1)).ok()
+        let jitter = if random is .Some(bytes) && !bytes.is_empty() { bytes[0].to_f64() / 255.0 } else { 0.0 }
+        let pause = milliseconds(settings.retry.delay_seconds(n - 1, jitter, after))
+        let remaining = pause
+        while remaining != 0 && !closed(flag) {
+            let step = std.num.min(remaining, 50)
+            std.sys.Clock.sleep(std.time.nanos(step * 1_000_000))
+            remaining -= step
+        }
+        if closed(flag) { fail s2.errors.S2Error.AbortedError { context: ctx.clone() } }
+        if ctx.attempts < std.u64.MAX { ctx.attempts += 1 }
+    }
+}
+
+pub fn json<T: std.Json>(response: http.ClientResponse, context: s2.errors.Context) -> T fails { s2.errors.S2Error } {
+    std.json.decode_bytes<T>(response.body) catch { _ => fail protocol(context, "invalid JSON response") }
+}

@@ -1,0 +1,49 @@
+namespace s2.acks
+
+pub struct BatchExpectation {
+    pub record_count: u64,
+    pub match_seq_num: Option<u64> = .None,
+}
+
+pub fn BatchExpectation.from_batch(batch: s2.records.AppendBatch) -> BatchExpectation {
+    BatchExpectation { record_count: batch.records().len, match_seq_num: batch.match_seq_num() }
+}
+
+priv fn invalid(context: s2.errors.Context, message: str) -> s2.errors.S2Error {
+    .ProtocolError { context: context.clone(), message: message.clone() }
+}
+
+pub fn validate_unary(ack: s2.proto.AppendAck, batch: BatchExpectation, context: s2.errors.Context) fails { s2.errors.S2Error } {
+    let .Some(start) = ack.start else { fail invalid(context, "append ack missing start position") }
+    let .Some(end) = ack.end else { fail invalid(context, "append ack missing end position") }
+    let .Some(tail) = ack.tail else { fail invalid(context, "append ack missing tail position") }
+    if batch.record_count == 0 || end.seq_num < start.seq_num || end.seq_num - start.seq_num != batch.record_count {
+        fail invalid(context, "append ack does not span the submitted batch")
+    }
+    if batch.match_seq_num is .Some(seq_num) {
+        if start.seq_num != seq_num { fail invalid(context, "append ack start does not match match_seq_num") }
+    }
+    if start.timestamp > end.timestamp || (batch.record_count == 1 && start.timestamp != end.timestamp) {
+        fail invalid(context, "append ack start and end timestamps disagree")
+    }
+    if tail.seq_num < end.seq_num || tail.timestamp < end.timestamp || (tail.seq_num == end.seq_num && tail.timestamp != end.timestamp) {
+        fail invalid(context, "append ack tail is inconsistent with end")
+    }
+}
+
+pub fn validate_session(ack: s2.proto.AppendAck, in_flight: Option<BatchExpectation>, previous: Option<s2.proto.AppendAck>, context: s2.errors.Context) fails { s2.errors.S2Error } {
+    let .Some(batch) = in_flight else { fail invalid(context, "append ack has no in-flight batch") }
+    validate_unary(ack, batch, context)?
+    if previous is .Some(prior) {
+        let .Some(prior_end) = prior.end else { fail invalid(context, "previous append ack missing end position") }
+        let .Some(prior_tail) = prior.tail else { fail invalid(context, "previous append ack missing tail position") }
+        let .Some(start) = ack.start else { fail invalid(context, "append ack missing start position") }
+        let .Some(tail) = ack.tail else { fail invalid(context, "append ack missing tail position") }
+        if start.seq_num < prior_end.seq_num || start.timestamp < prior_end.timestamp {
+            fail invalid(context, "append ack start precedes the previous ack end")
+        }
+        if tail.seq_num < prior_tail.seq_num || tail.timestamp < prior_tail.timestamp {
+            fail invalid(context, "append ack tail precedes the previous ack tail")
+        }
+    }
+}

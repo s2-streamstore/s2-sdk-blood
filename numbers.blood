@@ -1,0 +1,45 @@
+namespace s2.numbers
+
+pub const MAX_WAIT_SECONDS: u64 = 4_294_967_295
+
+pub fn positive(value: u64, operation: str, setting: str) fails { s2.errors.S2Error } {
+    if value == 0 { fail s2.errors.validation(operation, "$setting must be at least 1") }
+}
+
+pub fn nonnegative_duration(seconds: f64, operation: str, setting: str) fails { s2.errors.S2Error } {
+    if !seconds.is_finite() || seconds < 0.0 {
+        fail s2.errors.validation(operation, "$setting must be finite and nonnegative")
+    }
+}
+
+pub fn timeout(seconds: f64, setting: str) fails { s2.errors.S2Error } {
+    nonnegative_duration(seconds, "configure client", setting)?
+    if seconds == 0.0 { fail s2.errors.validation("configure client", "$setting must be positive") }
+}
+
+pub struct ReadStart {
+    pub position: ReadPosition = .TailOffset(0),
+    pub clamp: Option<bool> = .None,
+}
+
+pub enum ReadPosition { SeqNum(u64), TailOffset(u64), Timestamp(u64) }
+
+pub struct ReadStop {
+    pub count: Option<u64> = .None,
+    pub bytes: Option<u64> = .None,
+    pub until: Option<u64> = .None,
+    pub wait: Option<u64> = .None,
+}
+
+pub fn ReadStop.validate(stop: ReadStop) fails { s2.errors.S2Error } {
+    if stop.count is .Some(count) { positive(count, "configure read", "count")? }
+    if stop.bytes is .Some(bytes) { positive(bytes, "configure read", "bytes")? }
+    if stop.wait is .Some(wait) {
+        if wait > MAX_WAIT_SECONDS { fail s2.errors.validation("configure read", "wait exceeds 4294967295 seconds") }
+    }
+}
+
+pub struct StreamAges {
+    pub retention_age: Option<u64> = .None,
+    pub delete_on_empty_min_age: Option<u64> = .None,
+}

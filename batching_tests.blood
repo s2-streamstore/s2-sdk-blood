@@ -1,0 +1,163 @@
+namespace s2.batching_tests
+
+priv fn options(raw: std.json.Cursor, linger: f64) -> s2.records.BatchingConfig fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let seq: Option<u64> = if raw.opt_str("match_seq_num")? is .Some(n) { .Some(std.num.parse_u64(n)?) } else { .None }
+    s2.records.BatchingConfig {
+        max_batch_records: raw.u64_or("max_batch_records", 1000)?,
+        max_batch_bytes: raw.u64_or("max_batch_bytes", 1_048_576)?,
+        match_seq_num: seq,
+        fencing_token: raw.opt_str("fencing_token")?,
+        linger,
+    }
+}
+
+priv fn record(length: u64, timestamp: Option<str>) -> s2.records.AppendRecord fails { s2.errors.S2Error } {
+    let ts: Option<u64> = if timestamp is .Some(value) {
+        let n = std.num.parse_u64(value) catch {
+            _ => fail s2.errors.validation("construct record", "invalid timestamp")
+        }
+        .Some(n)
+    } else { .None }
+    s2.records.AppendRecord.new(std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(length)), [], ts)?
+}
+
+priv fn verify_batch(batch: s2.records.AppendBatch, mut expected: std.json.Cursor, inputs: [u64]) fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    let .Some(want) = expected.next_elem()? else { fail std.NotFound {} }
+    let records = want.field("records")?
+    let i: u64 = 0
+    while records.next_elem()? is .Some(index) {
+        assert i < batch.records().len
+        assert batch.records()[i].body().len == inputs[index.as_u64()?]
+        i += 1
+    }
+    assert i == batch.records().len
+    assert batch.fencing_token() == want.opt_str("fencing_token")?
+    if want.opt_str("match_seq_num")? is .Some(number) {
+        assert batch.match_seq_num() == Option<u64>.Some(std.num.parse_u64(number)?)
+    } else { assert batch.match_seq_num().is_none() }
+}
+
+priv fn check_batching_vectors(synchronous: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow, std.NotFound, s2.errors.S2Error } {
+        let data = std.sys.Fs.read("/home/ubuntu/repos/s2-specs/sdk/vectors/batcher.json")?
+        let cases = std.json.Cursor.new(data).field("cases")?
+        let passed: u64 = 0
+        while cases.next_elem()? is .Some(v) {
+            let raw = v.field("options")?
+            let config = options(raw, 60.0)?
+            let batcher = s2.batching.Batcher.new(config)?
+            let splitter = s2.batching.BatchSplitter.new(config)?
+            let outer = v.field("expect")?
+            let expect = outer.opt_field("if_representable")? ?? outer
+            let batches = expect.field("batches")?
+            let items = v.field("records")?
+            let lengths: Vec<u64> = []
+            let end = "clean"
+            while items.next_elem()? is .Some(item) {
+                let size = item.field("body_len")?.as_u64()?
+                lengths.push(size)
+                let timestamp = item.opt_str("timestamp")?
+                let result = try record(size, timestamp)
+                let input = match result {
+                    .Ok(r) => s2.batching.Input.Record(r),
+                    .Err(error) => s2.batching.Input.Error(error),
+                }
+                assert if synchronous { splitter.offer(input)? } else { batcher.offer(input, 0.0)? }
+                for _ in 0..2 {
+                    let next = if synchronous { try splitter.next() } else { try batcher.next(0.0) }
+                    match next {
+                        .Ok(.Some(batch)) => verify_batch(batch, mut batches, lengths)?,
+                        .Ok(.None) => break,
+                        .Err(error) => { end = error.kind(); break },
+                    }
+                }
+                if end != "clean" { break }
+            }
+            if end == "clean" {
+                if v.field("input_end")?.kind()? is .Object {
+                    let error = s2.batching.Input.Error(.AbortedError { context: s2.errors.Context { operation: "source" } })
+                    assert if synchronous { splitter.offer(error)? } else { batcher.offer(error, 0.0)? }
+                    let next = if synchronous { try splitter.next() } else { try batcher.next(0.0) }
+                    assert next.is_err()
+                    end = "upstream"
+                } else {
+                    assert if synchronous { splitter.offer(.End)? } else { batcher.offer(.End, 0.0)? }
+                    let next = if synchronous { splitter.next()? } else { batcher.next(0.0)? }
+                    if next is .Some(batch) { verify_batch(batch, mut batches, lengths)? }
+                    assert if synchronous { splitter.is_finished() } else { batcher.is_finished() }
+                }
+            }
+            assert (v.field("name")?.as_str()?, end) == (v.field("name")?.as_str()?, expect.field("end")?.as_str()?)
+            assert batches.next_elem()?.is_none()
+            passed += 1
+        }
+        let mode = if synchronous { "synchronous" } else { "linger" }
+        std.sys.Stdio.write_out("batcher.json ($mode): $passed passed, 0 skipped\n")?
+}
+
+test "batcher.json" {
+    provide { std.sys.Host } {
+        check_batching_vectors(false)?
+        check_batching_vectors(true)?
+    }
+}
+
+test "batcher_state.json" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("/home/ubuntu/repos/s2-specs/sdk/vectors/batcher_state.json")?
+        let cases = std.json.Cursor.new(data).field("cases")?
+        let passed: u64 = 0
+        while cases.next_elem()? is .Some(v) {
+            let raw = v.field("options")?
+            let config = options(raw, raw.field("linger_ms")?.as_u64()?.to_f64() / 1000.0)?
+            let batcher = s2.batching.Batcher.new(config)?
+            let steps = v.field("steps")?
+            let source: Vec<str> = []
+            let next: u64 = 0
+            let now = 0.0
+            while steps.next_elem()? is .Some(step) {
+                match step.field("op")?.as_str()? {
+                    "offer" => {
+                        source.push(step.field("body_hex")?.as_str()?)
+                        if batcher.wants_input() {
+                            let body = std.enc.hex_decode_vec(source[next])?
+                            let r = s2.records.AppendRecord.new(move body, [], .None)?
+                            assert batcher.offer(.Record(r), now)?
+                            next += 1
+                        }
+                        if step.opt_str("expect")? == Option<str>.Some("unconsumed") { assert next < source.len() }
+                    },
+                    "expect_batch" => {
+                        batcher.request(now)?
+                        if next < source.len() && batcher.wants_input() {
+                            let body = std.enc.hex_decode_vec(source[next])?
+                            let r = s2.records.AppendRecord.new(move body, [], .None)?
+                            assert batcher.offer(.Record(r), now)?
+                            next += 1
+                        }
+                        now += config.linger
+                        let .Some(batch) = batcher.next(now)? else { fail std.NotFound {} }
+                        let expected = step.field("bodies_hex")?
+                        for r in batch.records() {
+                            let .Some(hex) = expected.next_elem()? else { fail std.NotFound {} }
+                            assert std.enc.hex_str(r.body()) == hex.as_str()?
+                        }
+                        assert expected.next_elem()?.is_none()
+                        assert !batcher.wants_input()
+                    },
+                    "stop" => batcher.stop(),
+                    "expect_source" => {
+                        let expected = step.field("if_cancel_safe")?
+                        while expected.next_elem()? is .Some(hex) {
+                            assert next < source.len() && source[next] == hex.as_str()?
+                            next += 1
+                        }
+                        assert next == source.len()
+                    },
+                    _ => assert false,
+                }
+            }
+            passed += 1
+        }
+        std.sys.Stdio.write_out("batcher_state.json: $passed passed, 0 skipped\n")?
+    }
+}

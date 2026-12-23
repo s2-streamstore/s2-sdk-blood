@@ -1,0 +1,52 @@
+namespace s2.core_tests
+
+test "HTTP error context and wrappers preserve their own classification" {
+    let context = s2.errors.Context { operation: "append", basin: .Some("my-basin"), stream: .Some("events"), attempts: 2 }
+    let error = s2.errors.from_http_response(context, 409, std.bytes.of_str(r#"{"code":"transaction_conflict","message":"conflict"}"#))
+    assert error.is_retryable() && error.has_no_side_effects()
+    assert error.message() == "append basin=my-basin stream=events (2 attempts): conflict"
+    let final = error.finish_append(true)
+    assert final.kind() == "IndefiniteAppendError"
+    assert final.is_retryable() && !final.has_no_side_effects()
+    assert final.server_error().is_none()
+    let .Some(attempt) = final.final_attempt_error() else { assert false; return }
+    assert attempt.message() == error.message()
+    let closed = s2.errors.S2Error.close_session(context, .Some(final.clone()))
+    assert closed.kind() == "SessionClosedError"
+    assert closed.has_no_side_effects() && !closed.is_retryable()
+    assert closed.message().contains("conflict")
+    assert closed.root_cause().message() == error.message()
+    let clean = s2.errors.S2Error.close_session(context, .None)
+    assert clean.failure().is_none()
+    assert clean.root_cause().kind() == "SessionClosedError"
+    assert clean.finish_append(true).kind() == "SessionClosedError"
+}
+
+test "invalid response text and terminal status" {
+    let context = s2.errors.Context { operation: "append" }
+    let error = s2.errors.from_http_response(context, 502, [255u8])
+    let .Some(server) = error.server_error() else { assert false; return }
+    assert server.message == "502" && server.code.is_none()
+    assert s2.errors.from_terminal_status(context, 200, []).kind() == "ProtocolError"
+}
+
+test "retry requires a transient error, a safe operation, and remaining budget" {
+    let config = s2.retry.RetryConfig {}
+    let context = s2.errors.Context { operation: "append" }
+    let uncertain = s2.errors.from_http_response(context, 503, [])
+    let safe = s2.retry.RetrySafety.Append { policy: .NoSideEffects, in_flight: false }
+    let unsafe = s2.retry.RetrySafety.Append { policy: .NoSideEffects, in_flight: true }
+    assert config.should_retry(1, safe, uncertain)
+    assert !config.should_retry(1, unsafe, uncertain)
+    assert !config.should_retry(3, safe, uncertain)
+    assert !config.should_retry(1, safe, s2.errors.validation("append", "invalid input"))
+    assert config.delay_seconds(1, 0.5, .None) == 0.2 + 0.2 * 0.5
+    assert config.delay_seconds(8, 1.0, .None) == 2.0
+    assert config.delay_seconds(8, 1.0, .Some(5000)) == 5.0
+    assert (try s2.retry.RetryConfig { min_base_delay: 1.0, max_base_delay: 0.0 }.validate()).is_err()
+}
+
+test "date-time parsing rejects invalid calendar dates" {
+    assert s2.dates.parse_datetime("2024-04-30T12:00:00Z")?.ns == 1_714_478_400_000_000_000
+    assert (try s2.dates.parse_datetime("2024-04-31T12:00:00Z")).is_err()
+}

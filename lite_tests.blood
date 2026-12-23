@@ -1,0 +1,178 @@
+namespace s2.lite_tests
+
+priv fn require(ok: bool, message: str) fails { s2.errors.S2Error } {
+    if !ok { fail s2.errors.validation("s2-lite integration", message) }
+}
+
+priv fn record(body: str) -> s2.records.AppendRecord fails { s2.errors.S2Error } {
+    s2.records.AppendRecord.new(std.bytes.of_str(body), [s2.records.Header { name: b"kind".to_vec(), value: b"example".to_vec() }], .None)?
+}
+
+priv fn batch(body: str, next: u64) -> s2.records.AppendBatch fails { s2.errors.S2Error } {
+    s2.records.AppendBatch.new([record(body)?], .Some(next), .Some("lite-fence"))?
+}
+
+priv fn query(next: u64, count: Option<u64>, bytes: Option<u64>) -> s2.read_session.Query {
+    s2.read_session.Query { start: s2.numbers.ReadStart { position: .SeqNum(next) },
+        stop: s2.numbers.ReadStop { count, bytes, wait: .Some(0) } }
+}
+
+priv fn check_record(value: s2.records.SequencedRecord, seq: u64, body: str, name: str, header: str) fails { s2.errors.S2Error } {
+    require(value.position.seq_num == seq && std.bytes.eq(value.body, body), "record position or body differs")?
+    require(value.headers.len() == 1 && std.bytes.eq(value.headers[0].name, name) &&
+        std.bytes.eq(value.headers[0].value, header), "record headers differ")?
+}
+
+priv fn append_live(stream: s2.S2Stream)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let live = stream.append_session()?
+    defer s2.LiveAppendSession.release(move live)
+    let first = live.session.submit(batch("append-a", 2)?, s2.transport.now_seconds())
+    let second = live.session.submit(batch("append-b", 3)?, s2.transport.now_seconds())
+    live.session.close()
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while std.sys.Clock.now() < deadline && live.session.closed().is_none() { live.drive() }
+    let .Some(result) = live.session.closed() else { fail s2.errors.validation("s2-lite integration", "append session timed out") }
+    if result is .Err(error) { fail error.clone() }
+    let .Some(.Ok(a)) = live.session.take_outcome(first) else { fail s2.errors.validation("s2-lite integration", "missing first append ack") }
+    let .Some(.Ok(b)) = live.session.take_outcome(second) else { fail s2.errors.validation("s2-lite integration", "missing second append ack") }
+    require(a.start is .Some(start) && start.seq_num == 2, "first append ack")?
+    require(b.end is .Some(end) && end.seq_num == 4, "second append ack")?
+}
+
+priv fn produce_live(stream: s2.S2Stream)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let live = stream.producer(s2.records.BatchingConfig { match_seq_num: .Some(4), fencing_token: .Some("lite-fence"), linger: 1.0 })?
+    defer s2.LiveProducer.release(move live)
+    let now = s2.transport.now_seconds()
+    let first = live.producer.submit(record("produce-a")?, now)
+    let second = live.producer.submit(record("produce-b")?, now)
+    let cut = live.producer.flush(now)?
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while std.sys.Clock.now() < deadline && live.producer.flushed(cut).is_none() { live.drive()? }
+    let .Some(result) = live.producer.flushed(cut) else { fail s2.errors.validation("s2-lite integration", "producer flush timed out") }
+    if result is .Err(error) { fail error.clone() }
+    require(live.producer.take_outcome(first) is .Some(.Ok(a)) && a.seq_num == 4, "first producer ack")?
+    require(live.producer.take_outcome(second) is .Some(.Ok(b)) && b.seq_num == 5, "second producer ack")?
+}
+
+priv fn read_live(stream: s2.S2Stream)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let live = stream.read_session(s2.read_session.Query { start: s2.numbers.ReadStart { position: .SeqNum(0) }, stop: s2.numbers.ReadStop {} })?
+    defer s2.LiveReadSession.release(move live)
+    let bodies: Vec<str> = ["lite-fence", "unary", "append-a", "append-b", "produce-a", "produce-b"]
+    let next: u64 = 0
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    require(live.session.start_pull(s2.read_session.until_caught_up(.Records)), "could not start catch-up pull")?
+    while std.sys.Clock.now() < deadline {
+        live.drive()
+        if live.session.take_item() is .Some(item) {
+            match item {
+                .Record(value) => {
+                    require(next < bodies.len(), "catch-up returned too many records")?
+                    if next == 0 { check_record(value, next, bodies[next], "", "fence")? }
+                    else { check_record(value, next, bodies[next], "kind", "example")? }
+                    next += 1
+                    require(live.session.start_pull(s2.read_session.until_caught_up(.Records)), "could not continue catch-up pull")?
+                },
+                .Done => {
+                    require(next == bodies.len() && live.session.is_caught_up() && live.session.is_open(), "unexpected catch-up completion")?
+                    return
+                },
+                .Error(error) => fail error.clone(),
+                .Batch(_) => fail s2.errors.validation("s2-lite integration", "expected record view"),
+            }
+        }
+    }
+    fail s2.errors.validation("s2-lite integration", "read session timed out")
+}
+
+priv fn exercise(url: str)
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { s2.errors.S2Error }
+{
+    let client = s2.S2Client.new("lite-test", s2.endpoints.Endpoints.new(url, url)?)?
+    defer {
+        client.close()
+        s2.S2Client.release(move client)
+    }
+    let suffix = s2.transport.request_token()?
+    let name = "blood-$suffix"
+    let created = client.create_basin(s2.types.CreateBasinRequest { basin: name.clone(),
+        config: .Some(s2.types.BasinConfig { create_stream_on_read: .Some(false) }) })?
+    let basin_deleted = false
+    defer { if !basin_deleted { client.delete_basin(name) ?? () } }
+    require(created.name == name, "create_basin returned a different basin")?
+    let basins = client.list_basins(s2.types.ListOptions { prefix: .Some(name.clone()) })?
+    require(basins.basins.len() == 1 && basins.basins[0].name == name, "list_basins did not return created basin")?
+    let _ = client.get_basin_config(name)?
+    let basin = client.basin(name)?
+    defer s2.S2Basin.release(move basin)
+    let events = "events"
+    let info = basin.create_stream(s2.types.CreateStreamRequest { stream: events.clone() })?
+    let stream_deleted = false
+    defer { if !stream_deleted { basin.delete_stream(events) ?? () } }
+    require(info.name == events, "create_stream returned a different stream")?
+    let streams = basin.list_streams()?
+    require(streams.streams.len() == 1 && streams.streams[0].name == events, "list_streams did not return created stream")?
+    let _ = basin.get_stream_config(events)?
+    let stream = basin.stream(events)?
+    defer s2.S2Stream.release(move stream)
+    require(stream.check_tail()?.seq_num == 0, "new stream tail not zero")?
+
+    let fence = s2.records.fence("lite-fence", .None)?
+    let fenced = stream.append(s2.records.AppendBatch.new([move fence], .Some(0), .None)?)?
+    require(fenced.end is .Some(end) && end.seq_num == 1, "fence ack")?
+    let wrong_seq = try stream.append(batch("unary", 0)?)
+    require(wrong_seq is .Err(.SeqNumMismatchError { assignable_seq_num: 1, .. }), "sequence mismatch was not reported")?
+    let unary = record("unary")?
+    let size = unary.metered_bytes()
+    let ack = stream.append(s2.records.AppendBatch.new([move unary], .Some(1), .Some("lite-fence"))?)?
+    require(ack.end is .Some(end) && end.seq_num == 2, "unary append ack")?
+    append_live(stream)?
+    require(stream.check_tail()?.seq_num == 4, "tail after append session")?
+    produce_live(stream)?
+    require(stream.check_tail()?.seq_num == 6, "tail after producer")?
+    let by_count = stream.read(query(1, .Some(1), .None))?
+    require(by_count.records.len() == 1, "unary read did not honor count")?
+    check_record(by_count.records[0], 1, "unary", "kind", "example")?
+    let by_bytes = stream.read(query(1, .None, .Some(size)))?
+    require(by_bytes.records.len() == 1, "unary read did not honor bytes")?
+    check_record(by_bytes.records[0], 1, "unary", "kind", "example")?
+    let at_tail = stream.read(query(6, .Some(1), .None))?
+    require(at_tail.records.is_empty(), "read at the tail returned records")?
+    read_live(stream)?
+    basin.delete_stream(events)?
+    stream_deleted = true
+    client.delete_basin(name)?
+    basin_deleted = true
+}
+
+priv fn run_if_configured(url: Option<str>) -> bool
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { s2.errors.S2Error }
+{
+    let .Some(origin) = url else { return false }
+    exercise(origin)?
+    true
+}
+
+test "live s2-lite management, unary operations and HTTP/2 sessions" {
+    provide { std.sys.Host, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) }
+    {
+        let url = std.sys.Env.var("S2_LITE_URL")
+        let ran = run_if_configured(url) catch { error => {
+            std.sys.Stdio.write_out("${error.message()}\n") ?? ()
+            fail error
+        } }
+        assert ran == url.is_some()
+        if ran { std.sys.Stdio.write_out("s2-lite live integration exercised\n")? }
+    }
+}
