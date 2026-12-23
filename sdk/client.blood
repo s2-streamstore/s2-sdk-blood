@@ -488,18 +488,28 @@ pub fn LiveProducer.drive(mut live: LiveProducer, budget_ms: u64 = 20) needs { s
     }
     let event = live.wire.poll(budget_ms, live.producer.wake_at())
     let now = s2.transport.now_seconds()
+    if producer_event(mut live.producer, live.wire, event, now) { live.wire.reset() }
+}
+
+// Return whether the caller must reset the transport after releasing producer state.
+priv fn producer_event(mut producer: s2.producer.Producer, wire: s2.transport.SessionWire, event: s2.transport.SessionEvent, now: f64)
+    -> bool needs { std.sys.Random }
+{
     match event {
-        .Established => live.producer.establish(now),
+        .Established => { producer.establish(now); false },
         .Message(message) => match (try s2.proto.decode_append_ack(message.payload)) {
-            .Ok(ack) => live.producer.ack(ack, message.reconnect_advised, now),
+            .Ok(ack) => { producer.ack(ack, message.reconnect_advised, now); false },
             .Err(_) => {
-                live.wire.reset()
-                live.producer.attempt_error(live.wire.bad_message(), now, jitter(), .None)
+                producer.attempt_error(wire.bad_message(), now, jitter(), .None)
+                true
             },
         },
-        .End(end) => { live.wire.reset(); live.producer.response_end(end, now, jitter()) },
-        .Failure { error, retry_after_ms } => { live.wire.reset(); live.producer.attempt_error(error, now, jitter(), retry_after_ms) },
-        .Pending => (),
+        .End(end) => { producer.response_end(end, now, jitter()); true },
+        .Failure { error, retry_after_ms } => {
+            producer.attempt_error(error, now, jitter(), retry_after_ms)
+            true
+        },
+        .Pending => false,
     }
 }
 

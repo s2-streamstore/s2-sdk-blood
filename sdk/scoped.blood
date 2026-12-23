@@ -1,0 +1,182 @@
+namespace s2
+
+/// A producer borrowed for the duration of a with_producer call.
+pub struct ScopedProducer {
+    priv inner: std.sync.Mutex<s2.producer.Producer>,
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv ready: std.sync.WaitFlag,
+}
+
+/// Drain accepted records on return or application failure. The application error takes precedence.
+@inline pub fn S2Stream.with_producer<T>(s: S2Stream, batching: s2.records.BatchingConfig = s2.records.BatchingConfig {},
+    config: Option<s2.append_session.Config> = .None, body: |ScopedProducer| -> T from { body } fails E)
+    -> T needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error, E }
+{
+    let LiveProducer { producer, wire } = s.producer(batching, config)?
+    let writer = ScopedProducer { inner: std.sync.Mutex.new(move producer), flag: s.client.flag.share(), ready: std.sync.WaitFlag.new() }
+    defer ScopedProducer.release(move writer)
+    // The fork borrows the linear wire exclusively. Callers only lock producer state.
+    let transport = std.sync.Mutex.new(move wire)
+    defer s2.transport.SessionWire.release(std.sync.Mutex.into_inner(move transport))
+    let value = scope {
+        let caller = std.perf.thread_id()
+        let worker = fork {
+            // Pool exhaustion can execute the fork inline before body starts.
+            if std.perf.thread_id() == caller {
+                writer.inner.with { mut p =>
+                    p.fail_session(s2.errors.validation("with_producer", "requires an available worker thread"))
+                }
+            } else {
+                writer.run(transport)
+            }
+        }
+        defer std.tasks.Task.join_ok(move worker)
+        defer writer.finish()
+        if writer.state().failure is .Some(error) { fail error }
+        body(writer)?
+    }
+    if writer.state().failure is .Some(error) { fail error }
+    move value
+}
+
+priv fn ScopedProducer.release(move writer: ScopedProducer) {
+    let ScopedProducer { inner, ready, flag } = move writer
+    std.sync.Shared.release_atomic(move flag)
+    std.sync.WaitFlag.close(move ready)
+    let _ = std.sync.Mutex.into_inner(move inner)
+}
+
+priv fn ScopedProducer.stopping(writer: ScopedProducer) -> bool {
+    s2.transport.closed(writer.flag) || std.tasks.scope_cancelled()
+}
+
+priv fn ScopedProducer.finish(writer: ScopedProducer) needs { std.sys.Clock } {
+    writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        else { p.close(s2.transport.now_seconds()) catch { error => p.fail_session(error) } }
+    }
+    writer.ready.notify_all()
+}
+
+/// Inspect acknowledgment and capacity counters without waiting on network I/O.
+pub fn ScopedProducer.state(writer: ScopedProducer) -> s2.append_session.State {
+    writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        p.state()
+    }
+}
+
+/// Accept a record, waiting for capacity when necessary.
+pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.AppendRecord) -> u64
+    needs { std.sys.Clock } fails { s2.errors.S2Error }
+{
+    let (ticket, status) = writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        let id = p.submit(move record, s2.transport.now_seconds())
+        (id, p.take_submission(id))
+    }
+    if status is .Accepted && !writer.ready.is_set() { writer.ready.notify_all() }
+    while status is .Waiting {
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+        status = writer.inner.with { mut p =>
+            if writer.stopping() { p.abort() }
+            p.take_submission(ticket)
+        }
+    }
+    require_accepted(status)?
+    ticket
+}
+
+/// Collect a ticket once, in any order.
+pub fn ScopedProducer.wait(writer: ScopedProducer, ticket: u64) -> s2.producer.RecordAck
+    needs { std.sys.Clock } fails { s2.errors.S2Error }
+{
+    loop {
+        let result = writer.inner.with { mut p =>
+            if writer.stopping() { p.abort() }
+            require_accepted(p.submission(ticket))?
+            p.take_outcome(ticket)
+        }
+        if result is .Some(outcome) {
+            return match move outcome {
+                .Ok(ack) => move ack,
+                .Err(error) => fail error,
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+}
+
+/// Send the partial batch and wait for all records accepted so far.
+pub fn ScopedProducer.flush(writer: ScopedProducer)
+    needs { std.sys.Clock } fails { s2.errors.S2Error }
+{
+    let cut = writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        p.flush(s2.transport.now_seconds())?
+    }
+    loop {
+        let result = writer.inner.with { mut p =>
+            if writer.stopping() { p.abort() }
+            p.flushed(cut)
+        }
+        if result is .Some(outcome) {
+            if outcome is .Err(error) { fail error }
+            return
+        }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+}
+
+priv fn ScopedProducer.abort(writer: ScopedProducer, mut wire: s2.transport.SessionWire)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    writer.inner.with { mut p => p.abort() }
+    wire.discard()
+}
+
+priv fn ScopedProducer.run(writer: ScopedProducer, transport: std.sync.Mutex<s2.transport.SessionWire>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let _ = writer.ready.wait_cancel(.None)
+    transport.with { mut wire =>
+        loop {
+            let now = s2.transport.now_seconds()
+            let (closed, action, wake, write_deadline) = writer.inner.with { mut p =>
+                if writer.stopping() { p.abort() }
+                p.advance(now, jitter()) catch { error => p.fail_session(error) }
+                (p.closed().is_some(), p.next_action(now), p.wake_at(), p.write_deadline())
+            }
+            // Selection and I/O are separate. Shutdown may have settled the
+            // ticket since selection, or while send was buffering the frame.
+            if writer.stopping() { writer.abort(mut wire); return }
+            if closed { wire.reset(); return }
+            if action is .Some(next) {
+                let result = try apply_append(mut wire, next)
+                if writer.stopping() { writer.abort(mut wire); return }
+                if result is .Err(error) {
+                    wire.reset()
+                    writer.inner.with { mut p => p.attempt_error(error, s2.transport.now_seconds(), jitter(), .None) }
+                    continue
+                } else if result is .Ok(true) {
+                    writer.inner.with { mut p => p.connected(s2.transport.now_seconds()) }
+                }
+                if !(next is .Send(_)) { continue }
+            }
+            if wake.is_none() && action.is_none() {
+                std.sys.Clock.sleep(std.time.nanos(5_000_000))
+                continue
+            }
+            let event = wire.poll(5, wake, write_deadline)
+            if writer.stopping() { writer.abort(mut wire); return }
+            if !(event is .Pending) {
+                let reset = writer.inner.with { mut p =>
+                    if writer.stopping() { p.abort(); true }
+                    else { producer_event(mut p, wire, event, s2.transport.now_seconds()) }
+                }
+                if reset { wire.discard() }
+            }
+        }
+    }
+}

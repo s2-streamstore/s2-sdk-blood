@@ -179,7 +179,9 @@ pub fn AppendSession.close(mut s: AppendSession) {
     }
 }
 
-priv fn AppendSession.fail_session(mut s: AppendSession, error: s2.errors.S2Error) {
+/// Settle outstanding work after an unrecoverable local failure.
+pub fn AppendSession.fail_session(mut s: AppendSession, error: s2.errors.S2Error) {
+    if s.closed().is_some() { return }
     let any_uncertain = false
     for i in s.oldest..s.next_ticket {
         if s.entries.get_view(i) is .Some(entry) && entry.batch.is_some() && entry.uncertain { any_uncertain = true }

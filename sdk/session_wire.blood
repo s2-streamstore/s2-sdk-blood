@@ -43,6 +43,14 @@ pub fn SessionWire.release(move w: SessionWire) needs { std.sys.Net, std.sys.Pol
     std.sync.Shared.release_atomic(move flag)
 }
 
+/// Drop buffered output without flushing a cancelled append.
+pub fn SessionWire.discard(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move w.socket.take() {
+        .Some(socket) => http.H2Socket.close(move socket),
+        .None => (),
+    }
+}
+
 pub fn SessionWire.reset(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let socket = w.socket.take()
     match move socket {
@@ -200,7 +208,7 @@ pub fn sleep_until(wake: Option<f64>, budget_ms: u64) needs { std.sys.Clock } {
     }
 }
 
-pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = .None) -> SessionEvent
+pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = .None, write_deadline: Option<f64> = .None) -> SessionEvent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let buffered = w.decode_pending()
@@ -215,6 +223,20 @@ pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = 
     let id = w.id
     let polled = match move w.socket.take() {
         .Some(socket) => {
+            // poll_stream flushes queued headers, DATA and flow-control frames
+            // before reading. Give writes the attempt deadline first.
+            if write_deadline is .Some(until) {
+                let remaining = std.num.max(0.0, until - now_seconds())
+                if (try socket.flush(http.read_deadline(now, milliseconds(remaining)))) is .Err(fault) {
+                    http.H2Socket.close(move socket)
+                    let error = match fault {
+                        .Timeout {} => s2.errors.S2Error.TimeoutError { context: w.context.clone(), message: "append attempt timed out" },
+                        .Cancelled {} => s2.errors.S2Error.AbortedError { context: w.context.clone() },
+                        _ => w.lost(false),
+                    }
+                    return .Failure { error, retry_after_ms: .None }
+                }
+            }
             let result: Option<http.H2Poll> = try socket.poll_stream(deadline)
             let credit_failed = if result is .Some(.Event(.Data { stream, bytes, .. })) && stream == id && socket.has_stream(id) {
                 (try socket.release_stream_capacity(id, bytes.len())).is_err()

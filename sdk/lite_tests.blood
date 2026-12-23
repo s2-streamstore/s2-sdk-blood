@@ -94,7 +94,7 @@ priv fn read_live(stream: s2.S2Stream)
 }
 
 priv fn exercise()
-    needs { std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.tasks.Tasks, std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { s2.errors.S2Error }
 {
     let client = s2.S2Client.from_env()?
@@ -153,6 +153,58 @@ priv fn exercise()
     require(limited.next_record()?.is_some() && !limited.session.is_open(), "count ends the reader")?
     require(limited.session.next_action(s2.transport.now_seconds()).is_none(), "read left a pending reset")?
     follow_after_catch_up(stream)?
+    // spec: A3, A4a, A8, C12
+    let idle_ack = stream.with_producer(.{ linger: 0.01, fencing_token: .Some("lite-fence") }) { writer =>
+        let ticket = writer.submit(record("idle")?)?
+        std.sys.Clock.sleep(std.time.nanos(500_000_000))
+        let state = writer.state()
+        require(state.acked_records == 1 && state.unacked_bytes == 0, "missing idle ack")?
+        writer.wait(ticket)?
+    }?
+    require(idle_ack.seq_num == 9, "idle ticket")?
+    require(stream.check_tail()?.seq_num == 10, "idle producer tail")?
+    stream.with_producer(.{ linger: 10.0, fencing_token: .Some("lite-fence") }) { writer =>
+        let _ = writer.submit(record("drain")?)?
+    }?
+    require(stream.check_tail()?.seq_num == 11, "normal exit did not drain")?
+    let result = try stream.with_producer(.{ linger: 10.0, fencing_token: .Some("lite-fence") }) { writer =>
+        let _ = writer.submit(record("drain on error")?)?
+        require(false, "application failure")?
+    }
+    require(result is .Err(error) && error.message() == "s2-lite integration: application failure", "application error lost")?
+    require(stream.check_tail()?.seq_num == 12, "error exit did not drain")?
+    let rejected = try stream.with_producer(.{ fencing_token: .Some("wrong") }) { writer =>
+        let _ = writer.submit(record("wrong fence")?)?
+    }
+    require(rejected.is_err(), "drain failure lost")?
+    let both = try stream.with_producer(.{ linger: 10.0, fencing_token: .Some("wrong") }) { writer =>
+        let _ = writer.submit(record("wrong fence")?)?
+        require(false, "callback failed")?
+    }
+    require(both is .Err(error) && error.message() == "s2-lite integration: callback failed", "drain masked callback")?
+    scope {
+        let token = std.tasks.scope_token()
+        let cancelled = try stream.with_producer(.{ linger: 10.0 }) { writer =>
+            let ticket = writer.submit(record("cancel")?)?
+            std.tasks.CancelToken.cancel(token)
+            require((try writer.wait(ticket)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "cancelled ticket")?
+        }
+        require(cancelled is .Err(.AbortedError { .. }), "cancelled producer")?
+    }
+    let other = s2.S2Client.from_env()?
+    defer s2.S2Client.release(move other)
+    let other_basin = other.basin(name)?
+    defer s2.S2Basin.release(move other_basin)
+    let other_stream = other_basin.stream(events)?
+    defer s2.S2Stream.release(move other_stream)
+    let closed = try other_stream.with_producer(.{ linger: 10.0 }) { writer =>
+        let first = writer.submit(record("one")?)?
+        let second = writer.submit(record("two")?)?
+        other.close()
+        require((try writer.wait(first)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "first ticket")?
+        require((try writer.wait(second)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "second ticket")?
+    }
+    require(closed is .Err(.AbortedError { .. }), "closed client")?
     basin.delete_stream(events)?
     stream_deleted = true
     client.delete_basin(name)?
@@ -191,7 +243,7 @@ priv fn follow_after_catch_up(stream: s2.S2Stream)
 }
 
 priv fn run_if_configured(configured: bool) -> bool
-    needs { std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.tasks.Tasks, std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { s2.errors.S2Error }
 {
     if !configured { return false }
@@ -200,7 +252,7 @@ priv fn run_if_configured(configured: bool) -> bool
 }
 
 test "live s2-lite management, unary operations and HTTP/2 sessions" {
-    provide { std.sys.Host, http.DnsLookup,
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) }
     {
         let configured = std.sys.Env.var("S2_ACCOUNT_ENDPOINT").is_some() && std.sys.Env.var("S2_ACCESS_TOKEN") == .Some("ignored")
@@ -210,5 +262,18 @@ test "live s2-lite management, unary operations and HTTP/2 sessions" {
         } }
         assert ran == configured
         if ran { std.sys.Stdio.write_out("s2-lite live integration exercised\n")? }
+    }
+}
+
+test "inline producer fork fails before calling the body" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Host, http.DnsLookup } {
+        let client = s2.S2Client.new("ignored")?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("inline-test")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let result = try stream.with_producer() { writer => writer.state() }
+        assert result is .Err(error) && error.message() == "with_producer: requires an available worker thread"
     }
 }
