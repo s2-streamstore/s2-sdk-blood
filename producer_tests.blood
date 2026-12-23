@@ -1,0 +1,21 @@
+namespace s2.producer_tests
+
+priv fn producer() -> s2.producer.Producer fails { s2.errors.S2Error } {
+    s2.producer.Producer.new(s2.records.BatchingConfig { linger: 1.0 }, s2.append_session.Config {},
+        s2.errors.Context { operation: "producer" })?
+}
+
+priv fn record() -> s2.records.AppendRecord fails { s2.errors.S2Error } {
+    s2.records.AppendRecord.new(b"hello".to_vec(), [], .None)?
+}
+
+test "producer flush covers accepted records discarded by abort" {
+    let p = producer()?
+    let before = p.flush(0.0)?
+    let id = p.submit(record()?, 0.0)
+    assert p.submission(id) is .Accepted
+    p.abort()
+    let after = p.flush(0.0)?
+    assert p.flushed(before) is .Some(.Ok(()))
+    assert p.flushed(after) is .Some(.Err(.AbortedError { .. }))
+}

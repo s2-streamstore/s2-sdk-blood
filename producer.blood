@@ -21,6 +21,7 @@ pub struct Producer {
     priv waiting: u64,
     priv lingering: Vec<u64>,
     priv deadline: Option<f64>,
+    priv discarded_partial: bool = false,
     priv next_seq: Option<u64>,
     priv capacity: u64,
     priv batch_capacity: u64,
@@ -148,7 +149,7 @@ pub fn Producer.cancel_submit(mut p: Producer, id: u64, now: f64) -> bool {
 
 pub fn Producer.flush(mut p: Producer, now: f64) -> u64 fails { s2.errors.S2Error } {
     if p.session.closed().is_none() { p.emit(now)? }
-    p.session.flush()
+    p.session.flush() + (if p.discarded_partial { 1 } else { 0 })
 }
 pub fn Producer.flushed(p: Producer, cut: u64) -> Option<Result<(), s2.errors.S2Error>> { p.session.flushed(cut) }
 pub fn Producer.close(mut p: Producer, now: f64) fails { s2.errors.S2Error } {
@@ -163,6 +164,7 @@ pub fn Producer.abort(mut p: Producer) {
 pub fn Producer.client_closed(mut p: Producer) { p.abort() }
 
 priv fn Producer.clear_pending(mut p: Producer) {
+    if p.accumulator.count() != 0 { p.discarded_partial = true }
     p.accumulator.clear()
     p.lingering.clear()
     p.deadline = .None
