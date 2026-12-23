@@ -55,6 +55,7 @@ pub fn SessionWire.reset(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, 
     let socket = w.socket.take()
     match move socket {
         .Some(s) => {
+            s.drop_queued_data(w.id)
             s.cancel(w.id)
             s.flush(http.read_deadline(std.sys.Clock.now(), 20)) ?? ()
             http.H2Socket.close(move s)
@@ -230,7 +231,7 @@ pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = 
                 if (try socket.flush(http.read_deadline(now, milliseconds(remaining)))) is .Err(fault) {
                     http.H2Socket.close(move socket)
                     let error = match fault {
-                        .Timeout {} => s2.errors.S2Error.TimeoutError { context: w.context.clone(), message: "append attempt timed out" },
+                        .Timeout {} => s2.errors.S2Error.TimeoutError { context: w.context.clone(), message: "session write timed out" },
                         .Cancelled {} => s2.errors.S2Error.AbortedError { context: w.context.clone() },
                         _ => w.lost(false),
                     }

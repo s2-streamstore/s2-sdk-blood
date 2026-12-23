@@ -142,12 +142,19 @@ acknowledgments and frees capacity even while the caller is idle.
 ```blood
 let ack = stream.with_producer() { producer =>
     let ticket = producer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
-    producer.wait(ticket)?
+    let ack = producer.wait(ticket)?
+    let _ = producer.forget(ticket)
+    move ack
 }?
 ```
 
-`submit` waits for capacity. Collect each ticket once with `wait`, in any
-order, to release its stored result. Use `flush()` to send the partial batch
+`submit` waits for capacity. Inspect tickets in any order. Repeated calls to
+`wait(ticket)` return the same result, including on failure. Call
+`forget(ticket)` when you no longer need the result. It returns `false` for
+pending or unknown tickets. A long-lived producer retains settled results
+until you forget them or release the producer.
+
+Use `flush()` to send the partial batch
 and wait for all records accepted so far. Leaving the scope drains accepted
 writes, including when the callback fails. The callback error takes precedence
 over a drain error. Cancellation and client shutdown abort pending work.
@@ -211,9 +218,8 @@ match reader.poll_batch_event(5)? {
 
 The argument is a socket polling interval in milliseconds. Connecting and
 writing can take longer, so keep network work off the UI thread. On a scoped
-producer, `writer.try_wait(ticket)?` collects a settled acknowledgment or
-returns `.None` while the worker is still sending. It consumes the outcome
-once, just like `wait()`. On a manual producer or append session, call
+producer, `writer.try_wait(ticket)?` returns the settled acknowledgment or
+`.None` while the worker is still sending. On a manual producer or append session, call
 `drive()` to make progress between checks.
 
 For lower-level control use `drive()` and the underlying state machine.

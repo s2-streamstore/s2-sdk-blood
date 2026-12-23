@@ -10,6 +10,8 @@ priv fn produce(stream: s2.S2Stream)
         producer.flush()?
         let a = producer.wait(first)?
         let b = producer.wait(second)?
+        let _ = producer.forget(first)
+        let _ = producer.forget(second)
         if a.seq_num != 0 || b.seq_num != 1 {
             fail s2.errors.validation("streaming", "expected sequence numbers 0 and 1")
         }

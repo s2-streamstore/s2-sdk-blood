@@ -1,6 +1,6 @@
 namespace s2
 
-/// Wait for capacity and return a ticket. Call wait once per ticket to collect its acknowledgment.
+/// Wait for capacity and return a ticket. Release each settled result with forget.
 pub fn LiveProducer.submit(mut live: LiveProducer, move record: s2.records.AppendRecord) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -37,20 +37,26 @@ priv fn collect<T>(move outcome: Option<Result<T, s2.errors.S2Error>>) -> Option
     }
 }
 
-/// Collect a settled ticket without driving I/O. None means the ticket is still pending.
+/// Inspect a ticket without driving I/O. None means the ticket is still pending.
 pub fn LiveProducer.try_wait(mut live: LiveProducer, ticket: u64) -> Option<s2.producer.RecordAck>
     fails { s2.errors.S2Error }
 {
     if live.wire.client_is_closed() { live.producer.client_closed() }
     require_accepted(live.producer.submission(ticket))?
-    collect(live.producer.take_outcome(ticket))?
+    collect(live.producer.outcome(ticket))?
 }
 
-/// Drive the producer until the ticket settles, then consume its outcome.
+/// Drop a settled ticket. Pending and unknown tickets are left alone and return false.
+pub fn LiveProducer.forget(mut live: LiveProducer, ticket: u64) -> bool {
+    live.producer.take_outcome(ticket).is_some()
+}
+
+/// Drive the producer until the ticket settles. Repeated waits return the same outcome.
 pub fn LiveProducer.wait(mut live: LiveProducer, ticket: u64) -> s2.producer.RecordAck
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
+    defer { if live.wire.client_is_closed() { live.wire.reset() } }
     loop {
         if live.try_wait(ticket)? is .Some(ack) { return move ack }
         live.drive()?
@@ -69,20 +75,26 @@ pub fn LiveAppendSession.submit(mut live: LiveAppendSession, move batch: s2.reco
     ticket
 }
 
-/// Collect a settled ticket without driving I/O. None means the ticket is still pending.
+/// Inspect a ticket without driving I/O. None means the ticket is still pending.
 pub fn LiveAppendSession.try_wait(mut live: LiveAppendSession, ticket: u64) -> Option<s2.proto.AppendAck>
     fails { s2.errors.S2Error }
 {
     if live.wire.client_is_closed() { live.session.client_closed() }
     require_accepted(live.session.submission(ticket))?
-    collect(live.session.take_outcome(ticket))?
+    collect(live.session.outcome(ticket))?
 }
 
-/// Drive the append session until the ticket settles, then consume its outcome.
+/// Drop a settled ticket. Pending and unknown tickets are left alone and return false.
+pub fn LiveAppendSession.forget(mut live: LiveAppendSession, ticket: u64) -> bool {
+    live.session.take_outcome(ticket).is_some()
+}
+
+/// Drive the append session until the ticket settles. Repeated waits return the same outcome.
 pub fn LiveAppendSession.wait(mut live: LiveAppendSession, ticket: u64) -> s2.proto.AppendAck
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
+    defer { if live.wire.client_is_closed() { live.wire.reset() } }
     loop {
         if live.try_wait(ticket)? is .Some(ack) { return move ack }
         live.drive()

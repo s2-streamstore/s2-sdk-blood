@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Take one read step with `poll_event()` or `poll_batch_event()`. Collect settled producer or append tickets with `try_wait()` without waiting for network I/O.
+- Take one read step with `poll_event()` or `poll_batch_event()`. Inspect producer or append tickets with `try_wait()` without waiting for network I/O.
+- **Upgrade from 0.2.0** — `wait(ticket)` now retains the result for repeated waits. Call `forget(ticket)` once finished with a settled ticket to bound memory in long-lived sessions.
+- Use the attempt timeout for HTTP/2 writes even on short polls. Discard queued request data when resetting a session.
 - Iterate lazily with `list_all_basins`, `list_all_streams`, `list_all_access_tokens`, and `list_all_network_policies`.
 - Provision resources with `ensure_basin` and `ensure_stream`. Inspect locations and manage the account default.
 - Let the service validate a zero retention age, preserving the server's error code and status.
