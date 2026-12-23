@@ -1,0 +1,78 @@
+namespace s2.management_tests
+
+priv fn route(path: str, result: str, status: u16, body: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.append("S2-Provision-Result", result)?
+    http.StubRoute.ok(.Put, .Exact { path: path.clone() }, status, move headers, std.bytes.of_str(body))
+}
+
+// spec: r1 M2
+test "ensure uses PUT for replacement and decodes header and status fallbacks" {
+    let info = r#"{"name":"examples","created_at":"2026-01-01T00:00:00Z"}"#
+    let stream = r#"{"name":"a/b","created_at":"2026-01-01T00:00:00Z"}"#
+    let config = http.ClientStubConfig { routes: [
+        route("/v1/basins/examples", "updated", 201, info)?,
+        route("/v1/streams/a%2Fb", "noop", 200, stream)?,
+        route("/v1/streams/unknown", "future", 201, stream)?,
+        route("/v1/streams/create", "created", 200, stream)?,
+    ] }
+    provide { http.Client.Stub(move config), std.sys.Host } {
+        let client = s2.S2Client.new("test")?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let ensured = client.ensure_basin("examples", s2.types.EnsureBasinRequest {
+            config: .Some(s2.types.BasinConfig { create_stream_on_read: .Some(false) }),
+        })?
+        assert ensured.info.name == "examples" && ensured.result is .Updated
+        let result = basin.ensure_stream("a/b", s2.types.StreamConfig { retention_policy: .Some(.Age(1234)) })?
+        assert result.info.name == "a/b" && result.result is .Noop
+        assert basin.ensure_stream("unknown")?.result is .Created
+        assert basin.ensure_stream("create")?.result is .Created
+        http.ClientStubCtrl.on_put("/v1/streams/missing", 200, stream)
+        assert basin.ensure_stream("missing")?.result is .Updated
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].body is .Json { data } && data.contains("\"create_stream_on_read\":false")
+        assert sent[1].body is .Json { data } && data.contains("\"retention_policy\":{\"age\":1234}")
+        assert sent[1].headers.get("s2-request-token").is_none()
+        assert sent[1].url == "https://examples.b.s2.dev/v1/streams/a%2Fb"
+    }
+}
+
+// spec: r1 D2 D5 M2 M3
+test "retention age zero reaches the service and an unknown policy fails locally" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test")?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let unknown = s2.types.StreamConfig { retention_policy: .Some(.Unknown("tomorrow")) }
+        assert (try basin.ensure_stream("a", unknown)).err() is .Some(.ValidationError { .. })
+        let request = s2.types.EnsureBasinRequest {
+            config: .Some(s2.types.BasinConfig { default_stream_config: .Some(move unknown) }),
+        }
+        assert (try client.ensure_basin("examples", request)).err() is .Some(.ValidationError { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_put("/v1/streams/a", 422, r#"{"code":"invalid","message":"age must be positive"}"#)
+        let zero = s2.types.StreamConfig { retention_policy: .Some(.Age(0)) }
+        let error = (try basin.ensure_stream("a", zero)).err()
+        assert error is .Some(.ServerError(server)) && server.status == 422
+        assert http.ClientStubCtrl.requests()[0].body is .Json { data } && data.contains("\"age\":0")
+    }
+}
+
+test "locations use the account endpoint and encode the new default as a JSON string" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test")?
+        defer s2.S2Client.release(move client)
+        let location = r#"{"name":"sample","is_private":false,"storage_classes":["standard","future"]}"#
+        http.ClientStubCtrl.on_get("/v1/locations", 200, "[$location]")
+        http.ClientStubCtrl.on_get("/v1/locations/default", 200, location)
+        http.ClientStubCtrl.on_put("/v1/locations/default", 200, location)
+        let choices = client.list_locations()?
+        assert choices.len() == 1 && choices[0].storage_classes is .Some(classes) && classes[1] == "future"
+        assert client.get_default_location()?.name == "sample"
+        assert client.set_default_location("sample")?.name == "sample"
+        assert http.ClientStubCtrl.requests()[2].body is .Json { data } && data == "\"sample\""
+    }
+}
