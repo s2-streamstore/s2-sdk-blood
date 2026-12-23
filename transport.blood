@@ -16,7 +16,7 @@ pub fn encoding(compression: s2.retry.Compression) -> str {
 pub fn request(config: s2.endpoints.ClientConfig, route: Route, method: http.Method, path: str, attempt: u64)
     -> http.ClientRequest fails { s2.errors.S2Error }
 {
-    let req = http.ClientRequest.new(method, "${route.origin}$path")
+    let req = http.ClientRequest.new(method, "${route.origin}/v1$path")
     let settings = config.settings()
     req.timeout = http.ClientTimeout {
         connect_ms: milliseconds(settings.connection_timeout),

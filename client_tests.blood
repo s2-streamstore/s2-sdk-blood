@@ -16,7 +16,7 @@ test "unary records request headers, base64, query and decoded responses" {
         defer s2.S2Basin.release(move basin)
         let stream = basin.stream("test/records", .Some(s2.keys.EncryptionKey.from_bytes("test-key")?))?
         defer s2.S2Stream.release(move stream)
-        let path = "/streams/test%2Frecords/records"
+        let path = "/v1/streams/test%2Frecords/records"
         http.ClientStubCtrl.on_get("$path/tail", 200, "{\"tail\":{\"seq_num\":2,\"timestamp\":7}}")
         http.ClientStubCtrl.on_post(path, 200, "{\"start\":{\"seq_num\":1,\"timestamp\":7},\"end\":{\"seq_num\":2,\"timestamp\":7},\"tail\":{\"seq_num\":2,\"timestamp\":7}}")
         http.ClientStubCtrl.on_get(path, 200, "{\"records\":[{\"seq_num\":1,\"timestamp\":7,\"body\":\"aGVsbG8=\"}]}")
@@ -55,23 +55,23 @@ test "management calls, open enums and empty pages" {
         defer s2.S2Client.release(move client)
         let basin = client.basin("examples")?
         defer s2.S2Basin.release(move basin)
-        http.ClientStubCtrl.on_get("/basins", 200, "{\"basins\":[],\"has_more\":false}")
-        http.ClientStubCtrl.on_post("/basins", 201, "{\"name\":\"examples\",\"created_at\":\"2026-01-01T00:00:00Z\"}")
-        http.ClientStubCtrl.on_get("/streams", 200, "{\"streams\":[{\"name\":\"s\",\"created_at\":\"2026-01-01T00:00:00Z\",\"cipher\":\"future-cipher\"}],\"has_more\":false}")
-        http.ClientStubCtrl.on_get("/access-tokens", 200, "{\"access_tokens\":[],\"has_more\":false}")
-        http.ClientStubCtrl.on_get("/network-policies", 200, "{\"network_policies\":[],\"has_more\":false}")
-        http.ClientStubCtrl.on_get("/metrics", 200, "{\"values\":[{\"future_metric\":{}}]}")
-        http.ClientStubCtrl.on_get("/metrics/examples", 200, "{\"values\":[]}")
-        http.ClientStubCtrl.on_get("/metrics/examples/a%2Fb", 200, "{\"values\":[]}")
-        http.ClientStubCtrl.on_get("/basins/examples", 200, "{}")
-        http.ClientStubCtrl.on_patch("/basins/examples", 200, "{\"create_stream_on_read\":true}")
-        http.ClientStubCtrl.on_get("/streams/broken", 302, "")
-        http.ClientStubCtrl.on_post("/access-tokens", 201, "{\"access_token\":\"test-issued-token\"}")
-        http.ClientStubCtrl.on_delete("/access-tokens/test-id", 404, "{\"code\":\"access_token_not_found\",\"message\":\"gone\"}")
+        http.ClientStubCtrl.on_get("/v1/basins", 200, "{\"basins\":[],\"has_more\":false}")
+        http.ClientStubCtrl.on_post("/v1/basins", 201, "{\"name\":\"examples\",\"created_at\":\"2026-01-01T00:00:00Z\"}")
+        http.ClientStubCtrl.on_get("/v1/streams", 200, "{\"streams\":[{\"name\":\"s\",\"created_at\":\"2026-01-01T00:00:00Z\",\"cipher\":\"future-cipher\"}],\"has_more\":false}")
+        http.ClientStubCtrl.on_get("/v1/access-tokens", 200, "{\"access_tokens\":[],\"has_more\":false}")
+        http.ClientStubCtrl.on_get("/v1/network-policies", 200, "{\"network_policies\":[],\"has_more\":false}")
+        http.ClientStubCtrl.on_get("/v1/metrics", 200, "{\"values\":[{\"future_metric\":{}}]}")
+        http.ClientStubCtrl.on_get("/v1/metrics/examples", 200, "{\"values\":[]}")
+        http.ClientStubCtrl.on_get("/v1/metrics/examples/a%2Fb", 200, "{\"values\":[]}")
+        http.ClientStubCtrl.on_get("/v1/basins/examples", 200, "{}")
+        http.ClientStubCtrl.on_patch("/v1/basins/examples", 200, "{\"create_stream_on_read\":true}")
+        http.ClientStubCtrl.on_get("/v1/streams/broken", 302, "")
+        http.ClientStubCtrl.on_post("/v1/access-tokens", 201, "{\"access_token\":\"test-issued-token\"}")
+        http.ClientStubCtrl.on_delete("/v1/access-tokens/test-id", 404, "{\"code\":\"access_token_not_found\",\"message\":\"gone\"}")
         let policy = "{\"id\":\"test-policy\",\"slug\":\"policy\",\"created_at\":\"2026-01-01T00:00:00Z\",\"policy\":{\"public_net\":{\"cidrs\":[\"192.0.2.0/24\"]}}}"
-        http.ClientStubCtrl.on_post("/network-policies", 201, policy)
-        http.ClientStubCtrl.on_get("/network-policies/test-policy", 200, policy)
-        http.ClientStubCtrl.on_delete("/network-policies/test-policy", 204, "")
+        http.ClientStubCtrl.on_post("/v1/network-policies", 201, policy)
+        http.ClientStubCtrl.on_get("/v1/network-policies/test-policy", 200, policy)
+        http.ClientStubCtrl.on_delete("/v1/network-policies/test-policy", 204, "")
         try {
         assert client.list_basins()?.basins.len() == 0
         assert client.create_basin(s2.types.CreateBasinRequest { basin: "examples" })?.name == "examples"
@@ -95,14 +95,14 @@ test "management calls, open enums and empty pages" {
         assert client.get_network_policy("test-policy")?.slug == "policy"
         client.delete_network_policy("test-policy")?
         let requests = http.ClientStubCtrl.requests()
-        assert requests[0].url == "https://a.s2.dev/basins"
+        assert requests[0].url == "https://a.s2.dev/v1/basins"
         assert requests[1].headers.get("s2-request-token").is_some()
-        assert requests[2].url == "https://examples.b.s2.dev/streams"
+        assert requests[2].url == "https://examples.b.s2.dev/v1/streams"
         assert requests[2].headers.get("s2-basin").is_none()
-        assert requests[5].url == "https://a.s2.dev/metrics?set=active-basins&token_id=a&token_id=b"
+        assert requests[5].url == "https://a.s2.dev/v1/metrics?set=active-basins&token_id=a&token_id=b"
         assert requests[10].body is .Json { data } && data.contains("\"create_stream_on_append\":null")
         http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_get("/basins", 200, "{\"basins\":[],\"has_more\":true}")
+        http.ClientStubCtrl.on_get("/v1/basins", 200, "{\"basins\":[],\"has_more\":true}")
         assert (try client.list_basins()).is_err()
         } catch { err => { std.sys.Stdio.write_out(err.message()) ?? (); fail err } }
     }
@@ -114,7 +114,7 @@ test "repeated retry-after-ms headers on an HTTP response are ignored" {
     let response = http.ClientResponse { status: 503, headers: headers.clone() }
     assert s2.transport.retry_after(response.headers) == .Some(20000)
     headers.append("Retry-After-Ms", "20000")?
-    let retry = http.StubRoute.ok(.Get, .Exact { path: "/basins" }, 503, move headers, b"{\"code\":\"hot_server\",\"message\":\"busy\"}".to_vec())
+    let retry = http.StubRoute.ok(.Get, .Exact { path: "/v1/basins" }, 503, move headers, b"{\"code\":\"hot_server\",\"message\":\"busy\"}".to_vec())
     provide { http.Client.Stub(http.ClientStubConfig { routes: [move retry] }), std.sys.Clock.Live, std.sys.Random.Live } {
         let settings = s2.retry.ClientSettings { retry: s2.retry.RetryConfig { min_base_delay: 0.0, max_base_delay: 0.0 } }
         let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.defaults(), settings)?
@@ -217,7 +217,7 @@ priv fn serve_read_run(mut sock: http.H2Socket) -> bool
     assert end_stream
     let path_matches = false
     for field in headers {
-        if field.named(":path") { path_matches = std.bytes.eq(field.value, "/streams/events/records?seq_num=1&count=1") }
+        if field.named(":path") { path_matches = std.bytes.eq(field.value, "/v1/streams/events/records?seq_num=1&count=1") }
     }
     assert path_matches
     sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "s2s/proto")], false)?

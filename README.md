@@ -74,6 +74,24 @@ retry-after, `s2s` framing, acknowledgments, batching, and append/read session
 state. Additional tests exercise protobuf round trips, unary requests with an
 HTTP stub, and append/read sessions over loopback HTTP/2.
 
+To exercise the SDK against a local S2 Lite server, build and run it from the
+S2 checkout:
+
+```sh
+cargo build --locked -p s2-lite
+target/debug/server --bind-address 127.0.0.1 --port 18081 --no-dashboard
+```
+
+Then, from the SDK checkout, run:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 S2_LITE_URL=http://127.0.0.1:18081 blood test --show-output
+```
+
+The live test creates and deletes a temporary basin and stream. It covers
+management, unary appends and reads, and HTTP/2 append, producer, and read
+sessions. Without `S2_LITE_URL`, it does not open a connection.
+
 ## Known limitations
 
 - Blood 0.0.19 is pre-alpha; its TLS and cryptography are unaudited. Do not use
