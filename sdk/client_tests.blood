@@ -208,9 +208,10 @@ priv fn serve_append_run(mut sock: http.H2Socket) -> bool
         assert input.records[0].body == b"hello".to_vec()
         let ack = s2.proto.AppendAck { start: .Some(pos(1)), end: .Some(pos(2)), tail: .Some(pos(2)) }
         let frame = s2.s2s.encode(s2.proto.encode_append_ack(ack), .None, false)?
-        sock.send_data(stream, frame, true)?
+        sock.send_data(stream, frame, false)?
         sock.flush(deadline)?
-        return true
+        let .Some(.Reset { stream: id, .. }) = sock.next_stream(deadline)? else { return false }
+        return id == stream
     }
 }
 
@@ -222,7 +223,7 @@ priv fn serve_append(move peer: std.os.Fd) -> Result<bool, str>
     try { .Ok(serve_append_run(mut sock)?) } catch { _ => .Err("append exchange failed") }
 }
 
-priv fn append_live(port: u16) -> Result<bool, str>
+priv fn append_live(port: u16, reset: std.sync.WaitFlag) -> Result<bool, str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     try {
@@ -235,15 +236,12 @@ priv fn append_live(port: u16) -> Result<bool, str>
         defer s2.S2Stream.release(move stream)
         let live = stream.append_session()?
         defer s2.LiveAppendSession.release(move live)
-        let id = live.session.submit(batch()?, s2.transport.now_seconds())
-        for _ in 0..70 {
-            live.drive()
-            if live.session.outcome(id) is .Some(outcome) {
-                if outcome is .Err(error) { return .Err(error.message()) }
-                return .Ok(true)
-            }
-        }
-        .Err("no append outcome")
+        let id = live.submit(batch()?)?
+        live.close()?
+        // Keep the handle alive until the peer confirms the reset. release()
+        // would otherwise conceal a close that forgot about the transport.
+        if !reset.wait_timeout(3_000_000_000) { return .Err("no reset after close") }
+        .Ok(live.state().status is .Closed && live.wait(id)?.end is .Some(p) && p.seq_num == 2)
     } catch { error => .Err(error.message()) }
 }
 
@@ -262,7 +260,7 @@ priv fn accept_peer(listener: std.os.Fd) -> Option<std.os.Fd>
     } catch { std.sys.IoError { .. } => .None }
 }
 
-// spec: r1 C7
+// spec: r1 A1, A6, A8a, C7, T10
 test "live HTTP2 s2s append session frame round trip" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
         std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks }
@@ -270,10 +268,13 @@ test "live HTTP2 s2s append session frame round trip" {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer { std.sys.Net.close(move listener) ?? () }
         let port = std.sys.Net.local_port(listener)?
+        let reset = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move reset)
         scope {
-            let client: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork { append_live(port) }
+            let client: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork { append_live(port, reset) }
             let accepted = accept_peer(listener)
             let server = match move accepted { .Some(peer) => serve_append(move peer), .None => Result<bool, str>.Err("no peer") }
+            if server is .Ok(true) { reset.notify_all() }
             let result = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client)
             assert server is .Ok(true)
             assert result is .Ok(.Ok(true))
@@ -411,7 +412,10 @@ priv fn await_reset(move peer: std.os.Fd, sent: std.sync.WaitFlag) -> bool
     id == stream
 }
 
-priv fn cancel_writer(port: u16, producer: bool, sent: std.sync.WaitFlag, reset: std.sync.WaitFlag) -> bool
+@derive(Copy)
+priv enum StopWriter { ClientWait, ClientFlush, ClientClose, Abort }
+
+priv fn cancel_writer(port: u16, producer: bool, stop: StopWriter, sent: std.sync.WaitFlag, reset: std.sync.WaitFlag) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
@@ -429,8 +433,12 @@ priv fn cancel_writer(port: u16, producer: bool, sent: std.sync.WaitFlag, reset:
         let ticket = writer.submit(s2.records.AppendRecord.new(b"pending".to_vec())?)?
         while !sent.is_set() && std.sys.Clock.now() < deadline { writer.drive(1)? }
         if !sent.is_set() { return false }
-        client.close()
+        if stop is .Abort { writer.abort() } else { client.close() }
+        if !(writer.state().status is .Failed) || writer.state().unacked_records != 0 { return false }
         if !((try writer.try_wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
+        if stop is .ClientFlush && !((try writer.flush()) is .Err(.AbortedError { .. })) { return false }
+        if stop is .ClientClose && !((try writer.close()) is .Err(.AbortedError { .. })) { return false }
+        if !(stop is .ClientWait) && !reset.wait_timeout(3_000_000_000) { return false }
         if !((try writer.wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
         return reset.wait_timeout(3_000_000_000)
     }
@@ -439,33 +447,80 @@ priv fn cancel_writer(port: u16, producer: bool, sent: std.sync.WaitFlag, reset:
     let ticket = writer.submit(batch()?)?
     while !sent.is_set() && std.sys.Clock.now() < deadline { writer.drive(1) }
     if !sent.is_set() { return false }
-    client.close()
+    if stop is .Abort { writer.abort() } else { client.close() }
+    if !(writer.state().status is .Failed) || writer.state().unacked_records != 0 { return false }
     if !((try writer.try_wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
+    if stop is .ClientFlush && !((try writer.flush()) is .Err(.AbortedError { .. })) { return false }
+    if stop is .ClientClose && !((try writer.close()) is .Err(.AbortedError { .. })) { return false }
+    if !(stop is .ClientWait) && !reset.wait_timeout(3_000_000_000) { return false }
     if !((try writer.wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
     reset.wait_timeout(3_000_000_000)
 }
 
-// spec: r1 A6, A6a, A8c, C12, T10
-test "blocking wait resets aborted HTTP2 writes even after inspecting the ticket" {
+// spec: r1 A6, A6a, A7, A8c, A9, C12, T10
+test "wait, flush, close and abort reset interrupted HTTP2 writes and preserve ticket failures" {
     provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
         for producer in [false, true] {
-            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
-            defer { std.sys.Net.close(move listener) ?? () }
-            let port = std.sys.Net.local_port(listener)?
-            let sent = std.sync.WaitFlag.new()
-            let reset = std.sync.WaitFlag.new()
-            defer std.sync.WaitFlag.close(move sent)
-            defer std.sync.WaitFlag.close(move reset)
-            scope {
-                let client = fork { cancel_writer(port, producer, sent, reset) ?? false }
-                let server = match move accept_peer(listener) {
-                    .Some(peer) => await_reset(move peer, sent) ?? false,
-                    .None => false,
+            for stop in [StopWriter.ClientWait, StopWriter.ClientFlush, StopWriter.ClientClose, StopWriter.Abort] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port = std.sys.Net.local_port(listener)?
+                let sent = std.sync.WaitFlag.new()
+                let reset = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move sent)
+                defer std.sync.WaitFlag.close(move reset)
+                scope {
+                    let client = fork { cancel_writer(port, producer, stop, sent, reset) ?? false }
+                    let server = match move accept_peer(listener) {
+                        .Some(peer) => await_reset(move peer, sent) ?? false,
+                        .None => false,
+                    }
+                    if server { reset.notify_all() }
+                    let ok = std.tasks.Task.join_ok(move client)
+                    assert server && ok
                 }
-                if server { reset.notify_all() }
-                let ok = std.tasks.Task.join_ok(move client)
-                assert server && ok
             }
         }
+    }
+}
+
+// spec: r1 A4c, A6a, A7, A8a, A8c, A9, C12
+test "idle writers close cleanly and unsent records settle on abort without opening a connection" {
+    provide { http.LiteralLookup, std.sys.Host } {
+        let url = "http://127.0.0.1:1"
+        let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.new(url, url)?)?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let idle = stream.append_session()?
+        defer s2.LiveAppendSession.release(move idle)
+        idle.flush()?
+        idle.close()?
+        idle.abort()
+        idle.close()?
+        assert idle.state().status is .Closed && idle.state().failure.is_none()
+        assert (try idle.submit(batch()?)) is .Err(.SessionClosedError { .. })
+
+        let pending = stream.append_session()?
+        defer s2.LiveAppendSession.release(move pending)
+        let id = pending.submit(batch()?)?
+        pending.abort()
+        assert (try pending.close()) is .Err(.AbortedError { .. })
+        assert (try pending.flush()) is .Err(.AbortedError { .. })
+        assert (try pending.wait(id)) is .Err(.SessionClosedError { .. })
+        assert pending.forget(id) && pending.state().unacked_batches == 0
+
+        let partial = stream.producer(.{ linger: 10.0 })?
+        defer s2.LiveProducer.release(move partial)
+        let record = partial.submit(s2.records.AppendRecord.new(b"partial".to_vec())?)?
+        assert partial.state().unacked_records == 1 && partial.state().unacked_batches == 0
+        client.close()
+        assert partial.state().status is .Failed && partial.state().unacked_bytes == 0
+        assert (try partial.flush()) is .Err(.AbortedError { .. })
+        assert (try partial.close()) is .Err(.AbortedError { .. })
+        assert (try partial.wait(record)) is .Err(.SessionClosedError { .. })
+        assert partial.forget(record)
     }
 }
