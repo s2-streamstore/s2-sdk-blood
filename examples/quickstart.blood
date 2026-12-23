@@ -1,0 +1,53 @@
+namespace s2.examples.quickstart
+
+priv fn append_and_read(stream: s2.S2Stream)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { s2.errors.S2Error }
+{
+    let record = s2.records.AppendRecord.new(b"hello".to_vec(), [], .None)?
+    let ack = stream.append(s2.records.AppendBatch.new([move record], .Some(0), .None)?)?
+    let .Some(start) = ack.start else { fail s2.errors.validation("quickstart", "append did not return a start position") }
+    let batch = stream.read(s2.read_session.Query {
+        start: s2.numbers.ReadStart { position: .SeqNum(start.seq_num) },
+        stop: s2.numbers.ReadStop { count: .Some(1), wait: .Some(0) },
+    })?
+    if batch.records.len() != 1 || !std.bytes.eq(batch.records[0].body, "hello") {
+        fail s2.errors.validation("quickstart", "read did not return the appended record")
+    }
+    std.sys.Stdio.write_out("Read hello at sequence number ${batch.records[0].position.seq_num}\n") catch {
+        _ => fail s2.errors.validation("quickstart", "could not write output"),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let .Some(url) = std.sys.Env.var("S2_LITE_URL") else {
+            std.sys.Stdio.eprintln("Set S2_LITE_URL to the local S2 Lite origin")
+            return 1
+        }
+        try {
+            let client = s2.S2Client.new("lite-test", s2.endpoints.Endpoints.new(url, url)?)?
+            defer {
+                client.close()
+                s2.S2Client.release(move client)
+            }
+            let name = "blood-${s2.transport.request_token()?}"
+            let _ = client.create_basin(s2.types.CreateBasinRequest { basin: name.clone() })?
+            errdefer { client.delete_basin(name) ?? () }
+            let basin = client.basin(name)?
+            defer s2.S2Basin.release(move basin)
+
+            let _ = basin.create_stream(s2.types.CreateStreamRequest { stream: "events" })?
+            errdefer { basin.delete_stream("events") ?? () }
+            let stream = basin.stream("events")?
+            defer s2.S2Stream.release(move stream)
+            append_and_read(stream)?
+            basin.delete_stream("events")?
+            client.delete_basin(name)?
+            0
+        } catch {
+            error => { std.sys.Stdio.eprintln(error.message()); 1 },
+        }
+    }
+}

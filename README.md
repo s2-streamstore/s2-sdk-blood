@@ -9,6 +9,9 @@ HTTP/2 and codecs for the `s2.v1` protobuf messages.
 
 ## Quick start
 
+For runnable examples that provision and clean up their own resources, see
+[Run the examples against S2 Lite](#run-the-examples-against-s2-lite).
+
 Set `S2_ACCESS_TOKEN` in the environment. For a custom service, set both
 `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT`; otherwise the SDK uses the
 default S2 endpoints. Replace the basin and stream names below with existing
@@ -70,10 +73,14 @@ checkout, run:
 
 ```sh
 git submodule update --init
+blood pkg fetch
 blood test
 blood check
 blood lint
 ```
+
+`blood lint` checks the SDK and examples. The lint config disables
+`unwired_export` because the examples only call part of the public SDK API.
 
 To test against a different spec checkout, set `S2_SPECS_DIR` to its root:
 
@@ -86,8 +93,9 @@ retry-after, `s2s` framing, acknowledgments, batching, and append/read session
 state. Additional tests exercise protobuf round trips, unary requests with an
 HTTP stub, and append/read sessions over loopback HTTP/2.
 
-To exercise the SDK against a local S2 Lite server, build and run it from the
-S2 checkout:
+## Run the examples against S2 Lite
+
+Build and start the server from an [S2 checkout](https://github.com/s2-streamstore/s2):
 
 ```sh
 cargo build --locked -p s2-lite
@@ -97,8 +105,18 @@ target/debug/server --bind-address 127.0.0.1 --port 18081 --no-dashboard
 Then, from the SDK checkout, run:
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 S2_LITE_URL=http://127.0.0.1:18081 blood test --show-output
+blood pkg fetch
+export S2_LITE_URL=http://127.0.0.1:18081
+blood run s2.examples.quickstart.main
+blood run s2.examples.streaming.main
+BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 ```
+
+The [unary example](examples/quickstart.blood) appends a record and reads it
+back by sequence number. The [streaming example](examples/streaming.blood)
+flushes a producer, checks the acknowledgments, and reads both records through
+an HTTP/2 session until it catches up. Each example creates and deletes a
+temporary basin and stream. Neither needs an S2 access token.
 
 The live test creates and deletes a temporary basin and stream. It covers
 management, unary appends and reads, and HTTP/2 append, producer, and read
