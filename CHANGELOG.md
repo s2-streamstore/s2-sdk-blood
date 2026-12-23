@@ -1,0 +1,19 @@
+# Changelog
+
+## [0.2.0](https://github.com/s2-streamstore/s2-sdk-blood/releases/tag/v0.2.0) (2026-12-23)
+
+- Append one record with `S2Stream.append_record()` and use the returned stream position to start a read with `Query.from_seq_num()`.
+- Submit records and collect acknowledgments with the blocking producer and append session helpers. Read records or batches with `.UntilCaughtUp`, then follow new writes on the same session.
+- Release the HTTP/2 request when a batch exhausts the count or byte limit. Buffered records remain available to the caller.
+- Include the MIT license in the SDK package and starter archive.
+
+### Upgrading from 0.1.0
+
+The examples and starter now use `S2Client.from_env()`. Replace `S2_LITE_URL`
+with the three exports printed by [S2 Lite](README.md#quick-start-with-s2-lite).
+The original 0.1.0 starter still reads `S2_LITE_URL`.
+
+## [0.1.0](https://github.com/s2-streamstore/s2-sdk-blood/releases/tag/v0.1.0) (2026-12-23)
+
+Initial release for Blood 0.0.19 with management APIs, unary appends and reads,
+HTTP/2 streaming sessions, batching, and a standalone starter.

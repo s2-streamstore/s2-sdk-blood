@@ -25,6 +25,7 @@ jobs:
       - uses: ./.github/actions/setup-blood
       - name: Fetch pinned Blood packages
         run: blood pkg fetch
+      - run: cmp LICENSE sdk/LICENSE
       - run: blood check
       - run: blood lint
       - run: blood test
@@ -79,7 +80,7 @@ jobs:
           version=$(awk -F'"' '/^    version:/ {print $2}' sdk/package.blood)
           grep -Fq "tag: \"v$version\"" starter/package.blood
           mkdir "$RUNNER_TEMP/hello-s2"
-          cp starter/package.blood examples/quickstart.blood "$RUNNER_TEMP/hello-s2/"
+          cp LICENSE starter/package.blood examples/quickstart.blood "$RUNNER_TEMP/hello-s2/"
           cd "$RUNNER_TEMP/hello-s2"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             [[ "$GITHUB_REF_NAME" == "v$version" ]]
@@ -90,7 +91,7 @@ jobs:
           blood pkg lock
           blood check
           blood run
-          tar -czf ../hello-s2.tar.gz package.blood package.lock quickstart.blood
+          tar -czf ../hello-s2.tar.gz LICENSE package.blood package.lock quickstart.blood
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.ref_type == 'tag'
         with:
