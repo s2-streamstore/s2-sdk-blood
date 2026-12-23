@@ -13,7 +13,7 @@ Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
 and start [S2 Lite](https://github.com/s2-streamstore/s2#quickstart) with the S2 CLI:
 
 ```sh
-s2 lite --port 8080
+s2 lite --bind-address 127.0.0.1 --port 8080
 ```
 
 In a second terminal, copy the exports printed by Lite:
