@@ -64,14 +64,21 @@ or `take_submission(ticket)` to collect a canceled or rejected submission.
 
 ## Tests and conformance
 
-Clone [s2-specs](https://github.com/s2-streamstore/s2-specs) into
-`/home/ubuntu/repos/s2-specs`: the vector tests currently read fixtures from
-that absolute path. From the SDK checkout, run:
+The conformance tests read fixtures from
+[s2-specs](https://github.com/s2-streamstore/s2-specs). Clone it alongside
+this repository and run the checks from the SDK checkout:
 
 ```sh
+git clone https://github.com/s2-streamstore/s2-specs.git ../s2-specs
 blood test
 blood check
 blood lint
+```
+
+If your checkout is elsewhere, set `S2_SPECS_DIR` to its root:
+
+```sh
+S2_SPECS_DIR=/path/to/s2-specs BLOOD_NO_VERDICT_CACHE=1 blood test
 ```
 
 The shared vectors cover endpoints, names, keys, numbers, dates, records, errors,
