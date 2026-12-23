@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
 
     outputs:
-      check-sha: ${{ steps.pr.outputs.pull-request-head-sha }}
+      check-sha: ${{ steps.submodules.outputs['s2-specs--updated'] == 'true' && steps.pr.outputs.pull-request-head-sha || '' }}
     steps:
       - name: Checkout Repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
