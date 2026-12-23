@@ -73,6 +73,7 @@ checkout, run:
 
 ```sh
 git submodule update --init
+blood pkg fetch
 blood test
 blood check
 blood lint
@@ -104,6 +105,7 @@ target/debug/server --bind-address 127.0.0.1 --port 18081 --no-dashboard
 Then, from the SDK checkout, run:
 
 ```sh
+blood pkg fetch
 export S2_LITE_URL=http://127.0.0.1:18081
 blood run s2.examples.quickstart.main
 blood run s2.examples.streaming.main
