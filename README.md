@@ -329,7 +329,9 @@ sessions. It runs when `S2_ACCOUNT_ENDPOINT` is set and `S2_ACCESS_TOKEN` is
   this transport in production.
 - `with_producer` starts a parked task on scope entry. The first request
   opens when a batch is ready. A blocked connection attempt can delay scope exit.
-  If the task pool runs the fork inline, the scope fails before calling your code.
+  If the task pool runs the fork inline at startup, the scope fails before
+  calling your code. A queued worker that first runs during scope exit drains
+  accepted records on the joining thread.
 - Streaming opens an HTTP/2 connection per attempt rather than using a
   client-owned pool.
 - `client.close()` sets a shared shutdown flag. It rejects new operations but

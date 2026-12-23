@@ -22,8 +22,11 @@ pub struct ScopedProducer {
     let value = scope {
         let caller = std.perf.thread_id()
         let worker = fork {
-            // Pool exhaustion can execute the fork inline before body starts.
-            if std.perf.thread_id() == caller {
+            // A fork that runs inline on entry would block the callback.
+            // PoolTasks can also run the queued worker in join_ok, after
+            // finish closed acceptance. In that case it must drain the
+            // accepted records, even when the callback returned an error.
+            if std.perf.thread_id() == caller && !(writer.state().status is .Closing) {
                 writer.inner.with { mut p =>
                     p.fail_session(s2.errors.validation("with_producer", "requires an available worker thread"))
                 }

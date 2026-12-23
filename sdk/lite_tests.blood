@@ -249,10 +249,35 @@ priv fn exercise()
         require((try writer.wait(second)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "second ticket")?
     }
     require(closed is .Err(.AbortedError { .. }), "closed client")?
+    drain_short_scopes(stream)?
     basin.delete_stream(events)?
     stream_deleted = true
     client.delete_basin(name)?
     basin_deleted = true
+}
+
+// spec: r1 A3, A5a, A8a
+// No sleeps, waits or flushes in the callback. A fast return can make the
+// thread joining the worker run it for the first time. Check the server's
+// tail too, since the application error takes precedence over drain errors.
+priv fn drain_short_scopes(stream: s2.S2Stream)
+    needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { s2.errors.S2Error }
+{
+    let start = stream.check_tail()?.seq_num
+    let count: u64 = 32
+    for i in 0..count {
+        let result = try stream.with_producer(.{
+            linger: 10.0, fencing_token: .Some("lite-fence"), match_seq_num: .Some(start + i),
+        }) { writer =>
+            let _ = writer.submit(record("short-$i")?)?
+            if i % 2 == 0 { require(false, "application failure")? }
+        }
+        if i % 2 == 0 {
+            require(result is .Err(error) && error.message() == "s2-lite integration: application failure", "application error lost")?
+        } else if result is .Err(error) { fail error.clone() }
+    }
+    require(stream.check_tail()?.seq_num == start + count, "short producer scope lost a record")?
 }
 
 // spec: A4, R6a, R8. Switch views, catch up twice and resume on the same session.
