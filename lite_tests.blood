@@ -104,7 +104,8 @@ priv fn exercise(url: str)
     }
     let suffix = s2.transport.request_token()?
     let name = "blood-$suffix"
-    let created = client.create_basin(s2.types.CreateBasinRequest { basin: name.clone() })?
+    let created = client.create_basin(s2.types.CreateBasinRequest { basin: name.clone(),
+        config: .Some(s2.types.BasinConfig { create_stream_on_read: .Some(false) }) })?
     let basin_deleted = false
     defer { if !basin_deleted { client.delete_basin(name) ?? () } }
     require(created.name == name, "create_basin returned a different basin")?

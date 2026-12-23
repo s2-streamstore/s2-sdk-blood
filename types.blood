@@ -1,11 +1,41 @@
 namespace s2.types
 
-@derive(std.Json)
 pub struct BasinConfig {
     pub create_stream_on_append: Option<bool> = .None,
     pub create_stream_on_read: Option<bool> = .None,
     pub default_stream_config: Option<StreamConfig> = .None,
     pub stream_cipher: Option<EncryptionAlgorithm> = .None,
+}
+
+@derive(std.Json)
+priv struct BasinConfigJson {
+    priv create_stream_on_append: Option<bool> = .None,
+    priv create_stream_on_read: Option<bool> = .None,
+    priv default_stream_config: Option<StreamConfig> = .None,
+    priv stream_cipher: Option<EncryptionAlgorithm> = .None,
+}
+
+impl std.Json for BasinConfig {
+    fn absent() -> BasinConfig fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "BasinConfig", found: .Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> BasinConfig fails { std.json.Bad } {
+        BasinConfig.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> BasinConfig fails { std.json.Bad } {
+        let value = BasinConfigJson.from_json_at(bytes, mut at, depth)?
+        BasinConfig { create_stream_on_append: value.create_stream_on_append, create_stream_on_read: value.create_stream_on_read,
+            default_stream_config: value.default_stream_config.clone(), stream_cipher: value.stream_cipher.clone() }
+    }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let body = "{"
+        if x.create_stream_on_append is .Some(value) { patch_field<bool>(mut body, "create_stream_on_append", .Set(value)) }
+        if x.create_stream_on_read is .Some(value) { patch_field<bool>(mut body, "create_stream_on_read", .Set(value)) }
+        if x.default_stream_config is .Some(value) { patch_field<StreamConfig>(mut body, "default_stream_config", .Set(value.clone())) }
+        if x.stream_cipher is .Some(value) { patch_field<EncryptionAlgorithm>(mut body, "stream_cipher", .Set(value.clone())) }
+        body.push("}")
+        std.json.put(mut out, mut at, body)
+    }
 }
 
 @derive(std.Json)

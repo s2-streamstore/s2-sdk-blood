@@ -38,6 +38,18 @@ test "live append options override client retry policy and timeouts" {
     }
 }
 
+test "basin config JSON omits unset flags and preserves explicit false" {
+    let empty = std.json.encode(s2.types.BasinConfig {})
+    assert empty == "{}"
+    let config = s2.types.BasinConfig { create_stream_on_read: .Some(false) }
+    let encoded = std.json.encode(config)
+    assert encoded == "{\"create_stream_on_read\":false}"
+    let decoded = std.json.decode<s2.types.BasinConfig>(encoded)?
+    assert decoded.create_stream_on_read == .Some(false)
+    assert decoded.create_stream_on_append.is_none()
+    assert (try std.json.decode<s2.types.BasinConfig>("{\"create_stream_on_append\":42}")).is_err()
+}
+
 test "unary records request headers, base64, query and decoded responses" {
     provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
         let base = "http://127.0.0.1:8080"
