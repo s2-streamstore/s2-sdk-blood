@@ -507,7 +507,8 @@ pub fn LiveAppendSession.drive(mut live: LiveAppendSession, budget_ms: u64 = 20)
         }
         if !(action is .Send(_)) { return }
     }
-    let event = live.wire.poll(budget_ms, live.session.wake_at())
+    let deadline = live.session.wake_at()
+    let event = live.wire.poll(budget_ms, deadline, deadline)
     let now = s2.transport.now_seconds()
     match event {
         .Established => live.session.establish(now),
@@ -542,7 +543,7 @@ pub fn LiveProducer.drive(mut live: LiveProducer, budget_ms: u64 = 20) needs { s
         }
         if !(action is .Send(_)) { return }
     }
-    let event = live.wire.poll(budget_ms, live.producer.wake_at())
+    let event = live.wire.poll(budget_ms, live.producer.wake_at(), live.producer.write_deadline())
     let now = s2.transport.now_seconds()
     if producer_event(mut live.producer, live.wire, event, now) { live.wire.reset() }
 }
@@ -607,7 +608,7 @@ priv fn LiveReadSession.drive_once(mut live: LiveReadSession, started: f64, budg
         s2.transport.sleep_until(live.session.wake_at(), budget_ms)
         return
     }
-    let event = live.wire.poll(budget_ms)
+    let event = live.wire.poll(budget_ms, .None, live.session.wake_at())
     let now = s2.transport.now_seconds()
     let request = live.request
     match event {

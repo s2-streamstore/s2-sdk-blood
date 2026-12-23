@@ -169,18 +169,24 @@ priv fn exercise()
     require(limited.next_record()?.is_some() && !limited.session.is_open(), "count ends the reader")?
     require(limited.session.next_action(s2.transport.now_seconds()).is_none(), "read left a pending reset")?
     follow_after_catch_up(stream)?
-    // spec: A3, A4a, A8, C12
+    // spec: r1 A3, A4a, A6, A8, C12
     let idle_ack = stream.with_producer(.{ linger: 0.01, fencing_token: .Some("lite-fence") }) { writer =>
         let ticket = writer.submit(record("idle")?)?
         std.sys.Clock.sleep(std.time.nanos(500_000_000))
         let state = writer.state()
         require(state.acked_records == 1 && state.unacked_bytes == 0, "missing idle ack")?
-        writer.wait(ticket)?
+        let .Some(ack) = writer.try_wait(ticket)? else { fail s2.errors.validation("idle ticket", "ack still pending") }
+        require(writer.wait(ticket)?.seq_num == ack.seq_num, "scoped outcome must be stable")?
+        require(writer.forget(ticket) && !writer.forget(ticket), "scoped ticket release")?
+        require((try writer.try_wait(ticket)) is .Err(.ValidationError { .. }), "forgotten ticket should be unavailable")?
+        move ack
     }?
     require(idle_ack.seq_num == 9, "idle ticket")?
     require(stream.check_tail()?.seq_num == 10, "idle producer tail")?
     stream.with_producer(.{ linger: 10.0, fencing_token: .Some("lite-fence") }) { writer =>
-        let _ = writer.submit(record("drain")?)?
+        let ticket = writer.submit(record("drain")?)?
+        require(writer.try_wait(ticket)?.is_none(), "unflushed producer ticket should be pending")?
+        require(!writer.forget(ticket), "pending producer ticket must be retained")?
     }?
     require(stream.check_tail()?.seq_num == 11, "normal exit did not drain")?
     let result = try stream.with_producer(.{ linger: 10.0, fencing_token: .Some("lite-fence") }) { writer =>
@@ -216,8 +222,10 @@ priv fn exercise()
     let closed = try other_stream.with_producer(.{ linger: 10.0 }) { writer =>
         let first = writer.submit(record("one")?)?
         let second = writer.submit(record("two")?)?
+        // spec: r1 C12, A8c, A6
         other.close()
-        require((try writer.wait(first)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "first ticket")?
+        require((try writer.try_wait(first)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "first ticket")?
+        require((try writer.wait(first)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "repeat aborted ticket")?
         require((try writer.wait(second)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "second ticket")?
     }
     require(closed is .Err(.AbortedError { .. }), "closed client")?
@@ -239,25 +247,45 @@ priv fn follow_after_catch_up(stream: s2.S2Stream)
         rest.records[0].position.seq_num == 5, "batch after first record")?
     require(reader.next_record(.UntilCaughtUp)?.is_none(), "caught up record view")?
     require(reader.next_batch(.UntilCaughtUp)?.is_none(), "caught up batch view")?
+    // spec: r1 R6b, R6d, R7a, R7d
+    let quiet = reader.poll_event(1)?
+    require(quiet is .Pending || quiet is .Ready(.Heartbeat(_)), "quiet follow should have no records")?
+    require(reader.state().is_open && reader.state().next_seq_num == .Some(6), "quiet poll moved the cursor")?
 
     let writer = stream.append_session(.Some(.{ max_unacked_batches: 1 }))?
     defer s2.LiveAppendSession.release(move writer)
     let a = writer.submit(batch("after-a", 6)?)?
+    require(writer.try_wait(a)?.is_none(), "unflushed append ticket should be pending")?
+    require(!writer.forget(a), "pending append ticket must be retained")?
     let b = writer.submit(batch("after-b", 7)?)?
     require(writer.wait(b)?.start is .Some(second) && second.seq_num == 7, "second ticket")?
-    require(writer.wait(a)?.start is .Some(first) && first.seq_num == 6, "first ticket")?
-    require((try writer.wait(a)).is_err(), "ticket was already collected")?
-    require(reader.next_record()? is .Some(next) && next.position.seq_num == 6, "follow after catch-up")?
+    require(writer.try_wait(a)? is .Some(ack) && ack.start is .Some(first) && first.seq_num == 6, "first ticket")?
+    // spec: r1 A6
+    require(writer.wait(a)?.start is .Some(first) && first.seq_num == 6, "repeat append outcome")?
+    require(writer.forget(a) && (try writer.wait(a)).is_err(), "forgotten append ticket")?
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let step = reader.poll_event(3)?
+        if step is .Ready(.Record(next)) {
+            require(next.position.seq_num == 6, "follow after catch-up")?
+            break
+        }
+    }
+    require(reader.state().next_seq_num == .Some(7), "poll did not resume after a quiet period")?
+    require(reader.next_record()? is .Some(next) && next.position.seq_num == 7, "blocking read after polling")?
     reader.close()
     require(!reader.state().is_open && (try reader.next_batch_event()) is .Err(.SessionClosedError { .. }), "closed reader")?
+    require((try reader.poll_event()) is .Err(.SessionClosedError { .. }), "closed poll")?
 
     let producer = stream.producer(.{ max_batch_bytes: 16, fencing_token: .Some("lite-fence") })?
     defer s2.LiveProducer.release(move producer)
     let oversized = s2.records.AppendRecord.new(b"too large".to_vec())?
     require((try producer.submit(move oversized)).is_err(), "oversized submission")?
     let ticket = producer.submit(s2.records.AppendRecord.new(b"ok".to_vec())?)?
+    require(producer.try_wait(ticket)?.is_none(), "unflushed manual producer ticket should be pending")?
     require(producer.wait(ticket)?.seq_num == 8, "wait drives linger without an explicit flush")?
-    require((try producer.wait(ticket)).is_err(), "duplicate producer wait")?
+    require(producer.try_wait(ticket)? is .Some(ack) && ack.seq_num == 8, "repeat producer outcome")?
+    require(producer.forget(ticket) && (try producer.wait(ticket)).is_err(), "forgotten producer ticket")?
 }
 
 priv fn run_if_configured(configured: bool) -> bool

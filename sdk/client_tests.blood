@@ -324,12 +324,21 @@ priv fn read_live(port: u16, limit: str, reset: std.sync.WaitFlag) -> Result<boo
             else { s2.numbers.ReadStop { bytes: .Some(17) } }
         let live = stream.read_session(s2.read_session.Query.from_seq_num(1, stop))?
         defer s2.LiveReadSession.release(move live)
+        // Connecting takes one step. Demand must be withdrawn before changing views.
+        if !(live.poll_batch_event(1)? is .Pending && live.state().next_seq_num == .Some(1)) {
+            return .Err("first poll advanced the cursor")
+        }
         if !(live.next_event()? is .Some(.Heartbeat(tail)) && tail.seq_num == 1 && live.state().is_caught_up) {
             return .Err("missing first heartbeat")
         }
         if live.next_record(.UntilCaughtUp)?.is_some() { return .Err("expected immediate catch-up") }
-        if !(live.next_batch_event()? is .Some(.Heartbeat(tail)) && tail.seq_num == 1) {
-            return .Err("missing second heartbeat")
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        loop {
+            if std.sys.Clock.now() >= deadline { return .Err("missing second heartbeat") }
+            let polled = live.poll_batch_event(2)?
+            if polled is .Pending { continue }
+            if !(polled is .Ready(.Heartbeat(tail)) && tail.seq_num == 1) { return .Err("bad polled heartbeat") }
+            break
         }
         if !(live.next_record()? is .Some(record) && record.position.seq_num == 1 && record.body == b"hello".to_vec()) {
             return .Err("unexpected first record")
@@ -338,11 +347,12 @@ priv fn read_live(port: u16, limit: str, reset: std.sync.WaitFlag) -> Result<boo
         if !reset.wait_timeout(3_000_000_000) { return .Err("no reset while paused") }
         let state = live.state()
         if !state.is_open || state.is_caught_up || state.next_seq_num != .Some(2) { return .Err("invalid paused state") }
-        if !(live.next_batch_event()? is .Some(.Batch(batch)) && batch.records.len() == 1 &&
+        if !(live.poll_batch_event(1)? is .Ready(.Batch(batch)) && batch.records.len() == 1 &&
             batch.records[0].position.seq_num == 2 && batch.records[0].body == b"world".to_vec()) {
             return .Err("missing buffered record")
         }
-        .Ok(!live.state().is_open && live.state().is_caught_up && live.next_event()?.is_none() && live.next_batch()?.is_none())
+        .Ok(!live.state().is_open && live.state().is_caught_up && live.next_event()?.is_none() &&
+            live.next_batch()?.is_none() && live.poll_event()? is .Done && live.poll_batch_event()? is .Done)
     } catch { error => .Err(error.message()) }
 }
 
@@ -366,6 +376,81 @@ test "live HTTP2 read resets count and byte limits before the second pull" {
                 if result is .Ok(.Err(message)) { std.sys.Stdio.write_out("$message\n")? }
                 assert server is .Ok(true)
                 assert result is .Ok(.Ok(true))
+            }
+        }
+    }
+}
+
+priv fn await_reset(move peer: std.os.Fd, sent: std.sync.WaitFlag) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error }
+{
+    let sock = http.H2Socket.accept(move peer, http.H2Config.streaming())?
+    defer http.H2Socket.close(move sock)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 3000)
+    let .Some(.Headers { stream, .. }) = sock.next_stream(deadline)? else { return false }
+    sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "s2s/proto")], false)?
+    let .Some(.Data { bytes, .. }) = sock.next_stream(deadline)? else { return false }
+    sock.release_stream_capacity(stream, bytes.len())?
+    sent.notify_all()
+    let .Some(.Reset { stream: id, .. }) = sock.next_stream(deadline)? else { return false }
+    id == stream
+}
+
+priv fn cancel_writer(port: u16, producer: bool, sent: std.sync.WaitFlag, reset: std.sync.WaitFlag) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let origin = "http://127.0.0.1:$port"
+    let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.new(origin, origin)?)?
+    defer s2.S2Client.release(move client)
+    let basin = client.basin("examples")?
+    defer s2.S2Basin.release(move basin)
+    let stream = basin.stream("events")?
+    defer s2.S2Stream.release(move stream)
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    if producer {
+        let writer = stream.producer(.{ max_batch_records: 1 })?
+        defer s2.LiveProducer.release(move writer)
+        let ticket = writer.submit(s2.records.AppendRecord.new(b"pending".to_vec())?)?
+        while !sent.is_set() && std.sys.Clock.now() < deadline { writer.drive(1)? }
+        if !sent.is_set() { return false }
+        client.close()
+        if !((try writer.try_wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
+        if !((try writer.wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
+        return reset.wait_timeout(3_000_000_000)
+    }
+    let writer = stream.append_session()?
+    defer s2.LiveAppendSession.release(move writer)
+    let ticket = writer.submit(batch()?)?
+    while !sent.is_set() && std.sys.Clock.now() < deadline { writer.drive(1) }
+    if !sent.is_set() { return false }
+    client.close()
+    if !((try writer.try_wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
+    if !((try writer.wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
+    reset.wait_timeout(3_000_000_000)
+}
+
+// spec: r1 A6, A6a, A8c, C12, T10
+test "blocking wait resets aborted HTTP2 writes even after inspecting the ticket" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        for producer in [false, true] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            let sent = std.sync.WaitFlag.new()
+            let reset = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move sent)
+            defer std.sync.WaitFlag.close(move reset)
+            scope {
+                let client = fork { cancel_writer(port, producer, sent, reset) ?? false }
+                let server = match move accept_peer(listener) {
+                    .Some(peer) => await_reset(move peer, sent) ?? false,
+                    .None => false,
+                }
+                if server { reset.notify_all() }
+                let ok = std.tasks.Task.join_ok(move client)
+                assert server && ok
             }
         }
     }

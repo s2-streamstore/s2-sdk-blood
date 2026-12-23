@@ -88,22 +88,31 @@ pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.App
     ticket
 }
 
-/// Collect a ticket once, in any order.
+/// Inspect a ticket without waiting for the worker. None means it is still pending.
+pub fn ScopedProducer.try_wait(writer: ScopedProducer, ticket: u64) -> Option<s2.producer.RecordAck>
+    fails { s2.errors.S2Error }
+{
+    writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        require_accepted(p.submission(ticket))?
+        collect(p.outcome(ticket))?
+    }
+}
+
+/// Drop a settled ticket. Pending and unknown tickets are left alone and return false.
+pub fn ScopedProducer.forget(writer: ScopedProducer, ticket: u64) -> bool {
+    writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        p.take_outcome(ticket).is_some()
+    }
+}
+
+/// Wait for a ticket in any order. Repeated waits return the same outcome.
 pub fn ScopedProducer.wait(writer: ScopedProducer, ticket: u64) -> s2.producer.RecordAck
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
     loop {
-        let result = writer.inner.with { mut p =>
-            if writer.stopping() { p.abort() }
-            require_accepted(p.submission(ticket))?
-            p.take_outcome(ticket)
-        }
-        if result is .Some(outcome) {
-            return match move outcome {
-                .Ok(ack) => move ack,
-                .Err(error) => fail error,
-            }
-        }
+        if writer.try_wait(ticket)? is .Some(ack) { return move ack }
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
