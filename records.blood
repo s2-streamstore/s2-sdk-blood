@@ -1,0 +1,142 @@
+namespace s2.records
+
+pub const MAX_RECORD_BYTES: u64 = 1_048_576
+pub const MAX_BATCH_BYTES: u64 = MAX_RECORD_BYTES
+pub const MAX_BATCH_RECORDS: u64 = 1000
+pub const MAX_FENCING_TOKEN_BYTES: u64 = 36
+pub const MIN_RECORD_BYTES: u64 = 8
+
+pub struct Header {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+pub struct AppendRecord {
+    priv body: Vec<u8>,
+    priv headers: Vec<Header>,
+    priv timestamp: Option<u64>,
+}
+
+pub struct SequencedRecord {
+    pub body: Vec<u8>,
+    pub headers: Vec<Header>,
+    pub position: s2.StreamPosition,
+}
+
+priv fn record_size(body: [u8], headers: [Header]) -> u64 {
+    let size = MIN_RECORD_BYTES + body.len
+    for header in headers {
+        size += 2 + header.name.len() + header.value.len()
+    }
+    size
+}
+
+pub fn is_command_record(headers: [Header]) -> bool {
+    headers.len == 1 && headers[0].name.is_empty()
+}
+
+pub fn AppendRecord.new(move body: Vec<u8>, move headers: Vec<Header>, timestamp: Option<u64>) -> AppendRecord fails { s2.errors.S2Error } {
+    if record_size(body, headers) > MAX_RECORD_BYTES {
+        fail s2.errors.validation("construct append record", "metered record size exceeds 1 MiB")
+    }
+    AppendRecord { body, headers, timestamp }
+}
+
+pub fn AppendRecord.body(record: AppendRecord) -> [u8] from { record } { record.body.view_of() }
+pub fn AppendRecord.headers(record: AppendRecord) -> [Header] from { record } { record.headers.view_of() }
+pub fn AppendRecord.timestamp(record: AppendRecord) -> Option<u64> { record.timestamp }
+pub fn AppendRecord.metered_bytes(record: AppendRecord) -> u64 { record_size(record.body, record.headers) }
+pub fn AppendRecord.is_command(record: AppendRecord) -> bool { is_command_record(record.headers) }
+pub fn SequencedRecord.metered_bytes(record: SequencedRecord) -> u64 { record_size(record.body, record.headers) }
+pub fn SequencedRecord.is_command(record: SequencedRecord) -> bool { is_command_record(record.headers) }
+
+pub fn validate_fencing_token(token: str, operation: str) fails { s2.errors.S2Error } {
+    if token.len() > MAX_FENCING_TOKEN_BYTES {
+        fail s2.errors.validation(operation, "fencing token exceeds 36 bytes")
+    }
+}
+
+priv fn command(name: str, move body: Vec<u8>, timestamp: Option<u64>) -> AppendRecord {
+    AppendRecord { body, headers: [Header { name: [], value: std.bytes.of_str(name) }], timestamp }
+}
+
+pub fn fence(token: str, timestamp: Option<u64>) -> AppendRecord fails { s2.errors.S2Error } {
+    validate_fencing_token(token, "construct fence record")?
+    command("fence", std.bytes.of_str(token), timestamp)
+}
+
+pub fn trim(seq_num: u64, timestamp: Option<u64>) -> AppendRecord {
+    let body = std.bytes.Bytes.new()
+    body.push_u64_be(seq_num)
+    command("trim", std.bytes.Bytes.into_vec(move body), timestamp)
+}
+
+pub struct AppendBatch {
+    priv records: Vec<AppendRecord>,
+    priv match_seq_num: Option<u64>,
+    priv fencing_token: Option<str>,
+    priv bytes: u64,
+}
+
+pub fn AppendBatch.new(move records: Vec<AppendRecord>, match_seq_num: Option<u64>, fencing_token: Option<str>) -> AppendBatch fails { s2.errors.S2Error } {
+    let operation = "construct append batch"
+    let count = records.len()
+    if count == 0 || count > MAX_BATCH_RECORDS { fail s2.errors.validation(operation, "expected 1 to 1000 records") }
+    if match_seq_num is .Some(seq_num) {
+        if seq_num > std.u64.MAX - count { fail s2.errors.validation(operation, "match_seq_num plus record count overflows") }
+    }
+    if fencing_token is .Some(token) { validate_fencing_token(token, operation)? }
+    let bytes: u64 = 0
+    for record in records {
+        bytes += record.metered_bytes()
+        if bytes > MAX_BATCH_BYTES { fail s2.errors.validation(operation, "metered batch size exceeds 1 MiB") }
+    }
+    AppendBatch { records, match_seq_num, fencing_token: fencing_token.clone(), bytes }
+}
+
+pub fn AppendBatch.metered_bytes(batch: AppendBatch) -> u64 { batch.bytes }
+pub fn AppendBatch.records(batch: AppendBatch) -> [AppendRecord] from { batch } { batch.records.view_of() }
+pub fn AppendBatch.match_seq_num(batch: AppendBatch) -> Option<u64> { batch.match_seq_num }
+pub fn AppendBatch.fencing_token(batch: AppendBatch) -> Option<str> { batch.fencing_token.clone() }
+
+pub struct BatchingConfig {
+    pub max_batch_records: u64 = MAX_BATCH_RECORDS,
+    pub max_batch_bytes: u64 = MAX_BATCH_BYTES,
+    pub linger: f64 = 0.005,
+    pub match_seq_num: Option<u64> = .None,
+    pub fencing_token: Option<str> = .None,
+}
+
+pub fn BatchingConfig.validate(config: BatchingConfig) fails { s2.errors.S2Error } {
+    let operation = "configure batching"
+    if config.max_batch_records == 0 || config.max_batch_records > MAX_BATCH_RECORDS {
+        fail s2.errors.validation(operation, "max_batch_records must be between 1 and 1000")
+    }
+    if config.max_batch_bytes < MIN_RECORD_BYTES || config.max_batch_bytes > MAX_BATCH_BYTES {
+        fail s2.errors.validation(operation, "max_batch_bytes must be between 8 bytes and 1 MiB")
+    }
+    s2.numbers.nonnegative_duration(config.linger, operation, "linger")?
+    if config.fencing_token is .Some(token) { validate_fencing_token(token, operation)? }
+}
+
+pub fn BatchingConfig.validate_record(config: BatchingConfig, record: AppendRecord) fails { s2.errors.S2Error } {
+    if record.metered_bytes() > config.max_batch_bytes {
+        fail s2.errors.validation("validate batch record", "metered record size exceeds max_batch_bytes")
+    }
+}
+
+pub const DEFAULT_MAX_UNACKED_BYTES: u64 = 5_242_880
+
+pub fn validate_session_capacity(max_unacked_bytes: u64) fails { s2.errors.S2Error } {
+    if max_unacked_bytes < MAX_BATCH_BYTES {
+        fail s2.errors.validation("configure append session", "max_unacked_bytes must be at least 1 MiB")
+    }
+}
+
+pub fn BatchingConfig.validate_producer(config: BatchingConfig, max_unacked_bytes: u64) fails { s2.errors.S2Error } {
+    config.validate()?
+    validate_session_capacity(max_unacked_bytes)?
+    if max_unacked_bytes < 2 * config.max_batch_bytes {
+        fail s2.errors.validation("configure producer", "max_unacked_bytes must be at least twice max_batch_bytes")
+    }
+}

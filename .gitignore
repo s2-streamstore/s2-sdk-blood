@@ -1,0 +1,16 @@
+.blood/
+/build/
+/dist/
+/target/
+*.a
+*.so
+*.dylib
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.log
+*.tmp

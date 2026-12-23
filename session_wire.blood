@@ -1,0 +1,245 @@
+namespace s2.transport
+
+pub linear struct SessionWire {
+    priv config: s2.endpoints.ClientConfig,
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv route: Route,
+    priv path: str,
+    priv context: s2.errors.Context,
+    priv socket: Option<http.H2Socket> = .None,
+    priv id: u32 = 0,
+    priv decoder: s2.s2s.Decoder,
+    priv pending: Vec<u8> = [],
+    priv offset: u64 = 0,
+    priv eof: bool = false,
+    priv status: u16 = 0,
+    priv request_deadline: u64 = 0,
+    priv headers: http.ClientHeaders = http.ClientHeaders.new(),
+}
+
+pub enum SessionEvent {
+    Established,
+    Message(s2.s2s.Message),
+    End(s2.s2s.End),
+    Failure { error: s2.errors.S2Error, retry_after_ms: Option<u64> },
+    Pending,
+}
+
+pub fn SessionWire.new(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync.Atomic<bool>>, route: Route, path: str, context: s2.errors.Context) -> SessionWire {
+    SessionWire { config: config.clone(), flag: flag.share(), route: route.clone(), path: path.clone(),
+        context: context.clone(), decoder: s2.s2s.Decoder.new(context, config.settings().compression) }
+}
+
+pub fn SessionWire.client_is_closed(w: SessionWire) -> bool { closed(w.flag) }
+
+pub fn SessionWire.release(move w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let SessionWire { flag, socket, .. } = move w
+    match move socket { .Some(s) => http.H2Socket.close(move s), .None => () }
+    std.sync.Shared.release_atomic(move flag)
+}
+
+pub fn SessionWire.reset(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let socket = w.socket.take()
+    match move socket {
+        .Some(s) => {
+            s.cancel(w.id)
+            s.flush(http.read_deadline(std.sys.Clock.now(), 20)) ?? ()
+            http.H2Socket.close(move s)
+        },
+        .None => (),
+    }
+}
+
+pub fn SessionWire.retire(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move w.socket.take() {
+        .Some(s) => { s.drain(); put_socket(mut w.socket, move s) },
+        .None => (),
+    }
+}
+
+pub fn now_seconds() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1_000_000_000.0 }
+
+priv fn SessionWire.connect_error(w: SessionWire) -> s2.errors.S2Error {
+    .ConnectError { context: w.context.clone(), message: "HTTP/2 connection failed" }
+}
+
+priv fn SessionWire.lost(w: SessionWire, unprocessed: bool) -> s2.errors.S2Error {
+    .ConnectionLostError { context: w.context.clone(), unprocessed, message: "HTTP/2 session interrupted" }
+}
+
+pub fn SessionWire.open(mut w: SessionWire, method: http.Method, query: Option<s2.read_session.Query>, attempt: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    w.reset()
+    check_open(w.flag, w.context)?
+    w.context.attempts = attempt
+    let path = w.path.clone()
+    if query is .Some(q) { q.append_to(mut path) }
+    let req = request(w.config, w.route, method, path, attempt)?
+    let url = http.parse_url(req.url) catch { _ => fail protocol(w.context, "invalid HTTP/2 session URL") }
+    let scheme = if url.scheme is .Https { "https" } else { "http" }
+    let authority = std.url.parse(req.url) catch { _ => fail protocol(w.context, "invalid session authority") }
+    let host = if authority.port is .Some(port) { "${authority.host}:$port" } else { authority.host.clone() }
+    let fields: Vec<http.H2Field> = [http.H2Field.new(":method", http.method_name(method)), http.H2Field.new(":scheme", scheme),
+        http.H2Field.new(":authority", host), http.H2Field.new(":path", url.target), http.H2Field.new("content-type", "s2s/proto") ]
+    for header in req.headers.entries() {
+        let field = http.H2Field.new(header.name, header.value)
+        field.never_index = header.name == "authorization" || header.name == "s2-encryption-key"
+        fields.push(move field)
+    }
+
+    let roots = if url.scheme is .Https {
+        let source = std.sys.TlsRoots.system_roots() catch { _ => fail w.connect_error() }
+        tls.TrustStore.from_source(source) catch { _ => fail w.connect_error() }
+    } else { tls.TrustStore.new() }
+    let deadline = http.read_deadline(std.sys.Clock.now(), req.timeout.connect_ms)
+    let cfg = http.H2Config.streaming()
+    cfg.max_send_buffered = MAX_RESPONSE_BYTES
+    let socket = http.H2Socket.connect(url, http.H2Policy { allow_http: true, allow_private_ips: true }, roots, cfg, deadline) catch {
+        _ => fail w.connect_error()
+    }
+    let opened = try socket.open_stream(move fields, method is .Get)
+    if closed(w.flag) {
+        http.H2Socket.close(move socket)
+        fail s2.errors.S2Error.AbortedError { context: w.context.clone() }
+    }
+    let .Ok(id) = opened else {
+        http.H2Socket.close(move socket)
+        fail protocol(w.context, "could not open HTTP/2 stream")
+    }
+    w.id = id
+    put_socket(mut w.socket, move socket)
+    w.decoder = s2.s2s.Decoder.new(w.context, w.config.settings().compression)
+    w.pending = []
+    w.offset = 0
+    w.eof = false
+    w.status = 0
+    w.request_deadline = http.read_deadline(std.sys.Clock.now(), req.timeout.headers_ms)
+    w.headers = http.ClientHeaders.new()
+}
+
+pub fn SessionWire.send(mut w: SessionWire, batch: s2.records.AppendBatch) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { s2.errors.S2Error } {
+    let payload = s2.proto.encode_append_input(s2.proto.AppendInput.from_batch(batch))
+    let frame = s2.s2s.encode(payload, w.config.settings().compression, false)?
+    w.send_bytes(frame, false)?
+}
+
+pub fn SessionWire.half_close(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { s2.errors.S2Error } {
+    w.send_bytes("", true)?
+}
+
+priv fn SessionWire.send_bytes(mut w: SessionWire, bytes: [u8], end: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { s2.errors.S2Error } {
+    match move w.socket.take() {
+        .Some(socket) => {
+            let result = try socket.send_data(w.id, bytes, end)
+            put_socket(mut w.socket, move socket)
+            if result.is_err() { fail w.lost(false) }
+        },
+        .None => fail w.lost(true),
+    }
+}
+
+priv fn SessionWire.decode_pending(mut w: SessionWire) -> SessionEvent {
+    if w.status == 200 {
+        let message = w.decoder.next(w.pending, mut w.offset)
+        if w.offset == w.pending.len() {
+            w.pending.clear()
+            w.offset = 0
+        }
+        if message is .Some(msg) { return .Message(msg.clone()) }
+        if w.decoder.ending() is .Some(end) { return .End(end.clone()) }
+        if w.eof { return .End(w.decoder.finish()) }
+    } else if w.eof && w.status != 0 {
+        let response = http.ClientResponse { status: w.status, headers: w.headers.clone(), body: w.pending.clone() }
+        return .Failure { error: response_error(response, w.config.settings().compression, w.context), retry_after_ms: retry_after(w.headers) }
+    }
+    .Pending
+}
+
+priv fn SessionWire.response_headers(mut w: SessionWire, fields: [http.H2Field]) fails { s2.errors.S2Error } {
+    for field in fields {
+        if field.named(":status") {
+            let text = (try std.text.from_utf8_slice(field.value)).ok() ?? ""
+            let status = (try std.num.parse_u64(text)).ok() ?? 0
+            if status < 200 || status > 599 { fail protocol(w.context, "invalid HTTP/2 status") }
+            w.status = status.to_u16()
+        } else {
+            let name = std.text.from_utf8_slice(field.name) catch { _ => fail protocol(w.context, "invalid HTTP/2 header name") }
+            w.headers.append_bytes(name, field.value) catch { _ => fail protocol(w.context, "invalid HTTP/2 header") }
+        }
+    }
+    if w.status == 0 || (w.status > 200 && w.status < 300) { fail protocol(w.context, "session requires HTTP 200") }
+    if w.status == 200 {
+        let values = w.headers.get_all("content-encoding")
+        if values.len() > 1 || (values.len() == 1 && !std.text.eq_ignore_ascii_case(values[0], "identity")) {
+            fail protocol(w.context, "unexpected HTTP encoding on session")
+        }
+        let types = w.headers.get_all("content-type")
+        if types.len() != 1 || !std.text.eq_ignore_ascii_case(types[0], "s2s/proto") {
+            fail protocol(w.context, "unexpected HTTP/2 session content type")
+        }
+    }
+}
+
+pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64) -> SessionEvent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let buffered = w.decode_pending()
+    if !(buffered is .Pending) { return move buffered }
+    let now = std.sys.Clock.now()
+    if w.status >= 300 && now >= w.request_deadline {
+        w.pending.clear()
+        w.eof = true
+        return w.decode_pending()
+    }
+    let deadline = http.read_deadline(now, std.num.max(1, budget_ms))
+    let id = w.id
+    let polled = match move w.socket.take() {
+        .Some(socket) => {
+            let result: Option<http.H2Poll> = try socket.poll_stream(deadline)
+            let credit_failed = if result is .Some(.Event(.Data { stream, bytes, .. })) && stream == id && socket.has_stream(id) {
+                (try socket.release_stream_capacity(id, bytes.len())).is_err()
+            } else { false }
+            put_socket(mut w.socket, move socket)
+            if credit_failed { return .Failure { error: w.lost(false), retry_after_ms: .None } }
+            move result
+        },
+        .None => return .Pending,
+    }
+    match polled {
+        .None | .Some(.Eof) => return .Failure { error: w.lost(false), retry_after_ms: .None },
+        .Some(.Event(event)) => match event {
+            .Headers { stream, headers, end_stream } => {
+                if stream != w.id { return .Pending }
+                if (try w.response_headers(headers)) is .Err(error) { return .Failure { error: error.clone(), retry_after_ms: .None } }
+                w.eof = end_stream
+                if w.status == 200 { return .Established }
+            },
+            .Data { stream, bytes, end_stream } => {
+                if stream != w.id { return .Pending }
+                if bytes.len() > MAX_RESPONSE_BYTES - w.pending.len() {
+                    return .Failure { error: protocol(w.context, "HTTP/2 response exceeds body limit"), retry_after_ms: .None }
+                }
+                for byte in bytes { w.pending.push(byte) }
+                w.eof = end_stream
+            },
+            .Trailers { stream, .. } => if stream == w.id { w.eof = true },
+            .Reset { stream, code } => if stream == w.id {
+                return .Failure { error: w.lost(code == 7), retry_after_ms: .None }
+            },
+            .GoAway { last, .. } => if last < w.id { return .Failure { error: w.lost(true), retry_after_ms: .None } },
+            .Informational { .. } => (),
+        },
+        _ => (),
+    }
+    w.decode_pending()
+}
+
+pub fn SessionWire.bad_message(w: SessionWire) -> s2.errors.S2Error { protocol(w.context, "invalid session protobuf") }
+
+priv fn put_socket(mut slot: Option<http.H2Socket>, move socket: http.H2Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let next: Option<http.H2Socket> = .Some(move socket)
+    std.mem.swap(mut slot, mut next)
+    match move next { .Some(old) => http.H2Socket.close(move old), .None => () }
+}

@@ -1,0 +1,282 @@
+namespace s2.read_tests
+
+priv fn decimal(raw: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad, std.Malformed, std.Overflow } {
+    if raw.opt_str(key)? is .Some(value) { return .Some(std.num.parse_u64(value)?) }
+    .None
+}
+
+priv fn position(raw: std.json.Cursor) -> s2.StreamPosition fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    let .Some(seq_num) = decimal(raw, "seq_num")? else { fail std.NotFound {} }
+    let .Some(timestamp) = decimal(raw, "timestamp")? else { fail std.NotFound {} }
+    s2.StreamPosition { seq_num, timestamp }
+}
+
+priv fn tail(raw: std.json.Cursor, key: str) -> Option<s2.StreamPosition> fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    if raw.opt_field(key)? is .Some(value) && !(value.kind()? is .Null) { return .Some(position(value)?) }
+    .None
+}
+
+priv fn query_for(case_: std.json.Cursor) -> s2.read_session.Query fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let raw = case_.field("start")?
+    let position: s2.numbers.ReadPosition = if decimal(raw, "seq_num")? is .Some(n) { .SeqNum(n) }
+        else if decimal(raw, "timestamp")? is .Some(n) { .Timestamp(n) }
+        else { .TailOffset(decimal(raw, "tail_offset")? ?? 0) }
+    let start = s2.numbers.ReadStart { position, clamp: raw.opt_bool("clamp")? }
+    let stop = if case_.opt_field("stop")? is .Some(raw) {
+        s2.numbers.ReadStop { count: decimal(raw, "count")?, bytes: decimal(raw, "bytes")?, until: decimal(raw, "until")?, wait: decimal(raw, "wait")? }
+    } else { s2.numbers.ReadStop {} }
+    s2.read_session.Query { start: move start, stop: move stop }
+}
+
+priv fn event_batch(raw: std.json.Cursor) -> s2.proto.ReadBatch fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    let records: Vec<s2.records.SequencedRecord> = []
+    if raw.opt_field("records")? is .Some(array) {
+        let cursor = array
+        while cursor.next_elem()? is .Some(record) {
+            let body = std.bytes.Bytes.zeroed(record.u64_or("body_len", 0)?)
+            records.push(s2.records.SequencedRecord { position: position(record)?, body: std.bytes.Bytes.into_vec(move body), headers: [] })
+        }
+    }
+    s2.proto.ReadBatch { records: move records, tail: tail(raw, "tail")? }
+}
+
+priv fn server_error(raw: std.json.Cursor) -> s2.errors.S2Error fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    let status = raw.field("status")?.as_u64()?.to_u16()
+    let context = s2.errors.Context { operation: "read", read_only: true }
+    if tail(raw, "tail")? is .Some(p) {
+        let body = "{\"tail\":{\"seq_num\":${p.seq_num},\"timestamp\":${p.timestamp}}}"
+        return s2.errors.from_http_response(context, status, body)
+    }
+    let server = s2.errors.ServerError { context, status, code: raw.opt_str("code")?, message: raw.opt_str("message")? ?? "$status" }
+    .ServerError(server)
+}
+
+priv fn check_state(state: s2.read_session.State, want: std.json.Cursor) fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    if want.opt_field("next_seq_num")?.is_some() { assert state.next_seq_num == decimal(want, "next_seq_num")? }
+    if want.opt_field("last_observed_tail")?.is_some() {
+        if tail(want, "last_observed_tail")? is .Some(expected) {
+            let .Some(actual) = state.last_observed_tail else { fail std.NotFound {} }
+            assert actual.seq_num == expected.seq_num && actual.timestamp == expected.timestamp
+        } else { assert state.last_observed_tail.is_none() }
+    }
+    if want.opt_bool("is_caught_up")? is .Some(b) { assert state.is_caught_up == b }
+    if want.opt_bool("is_open")? is .Some(b) { assert state.is_open == b }
+}
+
+priv fn check_item(item: s2.read_session.Item, want: std.json.Cursor) fails { std.json.Bad, std.Malformed, std.Overflow } {
+    match item {
+        .Done => assert want.as_str()? == "clean",
+        .Error(error) => assert error.kind() == want.field("error")?.as_str()?,
+        .Record(record) => assert decimal(want, "record")? == Option<u64>.Some(record.position.seq_num),
+        .Batch(_) => assert false,
+    }
+}
+
+priv fn check_query(q: s2.read_session.Query, want: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    let path = "https://example.test/read"
+    q.append_to(mut path)
+    let url = std.url.parse(path)?
+    for key in ["seq_num", "timestamp", "tail_offset", "count", "bytes", "until", "wait", "clamp"] {
+        if want.opt_field(key)? is .Some(value) {
+            let actual = (try std.url.query_param(url.query ?? "", key)).ok()
+            if value.kind()? is .Null { assert actual.is_none() }
+            else if key == "clamp" {
+                assert actual == Option<str>.Some(if value.as_bool()? { "true" } else { "false" })
+            } else { assert actual == Option<str>.Some(value.as_str()?) }
+        }
+    }
+}
+
+priv struct Driver {
+    priv session: s2.read_session.ReadSession,
+    priv queue: Vec<Vec<u8>> = [],
+    priv at: u64 = 0,
+    priv opened: u64 = 0,
+    priv now: f64 = 0.0,
+    priv waiting: bool = false,
+}
+
+priv fn Driver.enqueue(mut d: Driver, step: std.json.Cursor) fails { std.json.Bad } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(step.raw()?)
+    d.queue.push(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn Driver.start(mut d: Driver, catch_up: bool) {
+    if d.waiting { return }
+    let pull = if catch_up { s2.read_session.until_caught_up(.Records) } else { s2.read_session.Pull {} }
+    assert d.session.start_pull(pull)
+    d.waiting = true
+}
+
+priv fn Driver.drive(mut d: Driver, replacement: bool, want: Option<std.json.Cursor>)
+    fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound }
+{
+    while true {
+        let .Some(action) = d.session.next_action(d.now) else {
+            if replacement && d.session.wake_at() is .Some(at) && at > d.now {
+                d.now = at
+                continue
+            }
+            assert !replacement
+            return
+        }
+        match action {
+            .Open { request, query, .. } => {
+                assert request == d.opened + 1
+                assert replacement || d.opened == 0
+                d.opened = request
+                if request > 1 && want is .Some(expected) { check_query(query, expected)? }
+                d.session.connected(request, d.now)
+                if replacement && request > 1 { return }
+            },
+            .Read(request) => {
+                if d.at == d.queue.len() { fail std.NotFound {} }
+                let step = std.json.Cursor.new(d.queue[d.at])
+                d.at += 1
+                let op = step.field("op")?.as_str()?
+                match op {
+                    "receive_batch" | "receive_heartbeat" => {
+                        let batch = event_batch(step)?
+                        assert d.session.receive(request, move batch, step.opt_bool("reconnect_advised")? ?? false, d.now)
+                    },
+                    "receive_clean_end" => assert d.session.response_end(request, .Clean, d.now, 0.0),
+                    "receive_error" => d.session.attempt_error(request, server_error(step)?, d.now, 0.0, .None),
+                    "disconnect" => d.session.attempt_error(request, .ConnectionLostError {
+                        context: s2.errors.Context { operation: "read", read_only: true }, unprocessed: false, message: "scripted disconnect"
+                    }, d.now, 0.0, .None),
+                    _ => assert false,
+                }
+            },
+            .Reset(_) | .Retire(_) => (),
+            .PauseRead(_) => assert false,
+        }
+        if d.opened > 0 && d.at < d.queue.len() { d.session.establish(d.opened) }
+    }
+}
+
+test "read_state.json" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("/home/ubuntu/repos/s2-specs/sdk/vectors/read_state.json")?
+        let cases = std.json.Cursor.new(data).field("cases")?
+        let passed: u64 = 0
+        while cases.next_elem()? is .Some(case_) {
+            let context = s2.errors.Context { operation: "read", read_only: true }
+            let query = query_for(case_)?
+            let d = Driver { session: s2.read_session.ReadSession.new(query, s2.read_session.Config {}, context)? }
+            let steps = case_.field("steps")?
+            while steps.next_elem()? is .Some(step) {
+                let op = step.field("op")?.as_str()?
+                match op {
+                    "receive_batch" | "receive_heartbeat" | "receive_clean_end" | "receive_error" | "disconnect" => d.enqueue(step)?,
+                    "next_request" => {
+                        d.start(step.opt_bool("until_caught_up")? ?? false)
+                        d.drive(true, step.opt_field("expect_request")?)?
+                    },
+                    "pull" | "pull_until_caught_up" => {
+                        d.start(op == "pull_until_caught_up")
+                        if d.opened > 0 && d.at < d.queue.len() { d.session.establish(d.opened) }
+                        d.drive(false, .None)?
+                        let .Some(item) = d.session.take_item() else { fail std.NotFound {} }
+                        d.waiting = false
+                        let raw = step.field("expect")?
+                        let want = raw.opt_field("if_representable")? ?? raw
+                        check_item(item, want.field("iteration")?)?
+                        check_state(d.session.state(), want)?
+                    },
+                    "close" => { d.session.close(); check_state(d.session.state(), step.field("expect")?)? },
+                    "abort" => { d.session.abort(); check_state(d.session.state(), step.field("expect")?)? },
+                    "check" => check_state(d.session.state(), step.field("expect")?)?,
+                    _ => assert false,
+                }
+            }
+            passed += 1
+        }
+        std.sys.Stdio.write_out("read_state.json: $passed passed, 0 skipped\n")?
+    }
+}
+
+test "read options omit tail zero and reject invalid stops" {
+    let start = s2.numbers.ReadStart {}
+    let empty = s2.read_session.Query { start: start.clone(), stop: s2.numbers.ReadStop {} }
+    let target = "/read"
+    empty.append_to(mut target)
+    assert target == "/read"
+    let bounded = s2.read_session.Query {
+        start: s2.numbers.ReadStart { position: .Timestamp(std.u64.MAX), clamp: .Some(false) },
+        stop: s2.numbers.ReadStop { count: .Some(1), bytes: .Some(8), until: .Some(10), wait: .Some(0) },
+    }
+    bounded.append_to(mut target)
+    assert target == "/read?timestamp=18446744073709551615&clamp=false&count=1&bytes=8&until=10&wait=0"
+    for stop in [s2.numbers.ReadStop { count: .Some(0) }, s2.numbers.ReadStop { bytes: .Some(0) }, s2.numbers.ReadStop { wait: .Some(s2.numbers.MAX_WAIT_SECONDS + 1) }] {
+        let query = s2.read_session.Query { start: start.clone(), stop: stop.clone() }
+        assert (try query.validate()).is_err()
+    }
+}
+
+test "batch view delivers buffered records and ignores heartbeats" {
+    let query = s2.read_session.Query { start: s2.numbers.ReadStart {}, stop: s2.numbers.ReadStop { count: .Some(2) } }
+    let s = s2.read_session.ReadSession.new(query, s2.read_session.Config {}, s2.errors.Context { operation: "read" })?
+    assert s.next_action(0.0).is_none()
+    assert s.start_pull(s2.read_session.until_caught_up(.Batches))
+    assert s.next_action(0.0) is .Some(.Open { request: 1, attempt: 1, .. })
+    s.establish(1)
+    assert s.next_action(0.0) is .Some(.Read(1))
+    assert s.receive(1, s2.proto.ReadBatch { records: [], tail: .Some(s2.StreamPosition { seq_num: 0, timestamp: 0 }) }, false, 0.0)
+    assert s.take_item() is .Some(.Done)
+    assert s.is_open() && s.is_caught_up()
+    assert s.start_pull(s2.read_session.Pull {})
+    assert s.next_action(1.0) is .Some(.Read(1))
+    let batch = s2.proto.ReadBatch {
+        records: [
+            s2.records.SequencedRecord { position: s2.StreamPosition { seq_num: 0, timestamp: 1 }, body: [], headers: [] },
+            s2.records.SequencedRecord { position: s2.StreamPosition { seq_num: 1, timestamp: 2 }, body: [], headers: [] },
+        ],
+        tail: .Some(s2.StreamPosition { seq_num: 2, timestamp: 2 }),
+    }
+    assert s.receive(1, move batch, false, 1.0)
+    assert s.take_item() is .Some(.Record(record)) && record.position.seq_num == 0
+    assert s.is_open() && !s.is_caught_up()
+    assert s.start_pull(s2.read_session.Pull { view: .Batches })
+    assert s.take_item() is .Some(.Batch(batch)) && batch.records.len() == 1 && batch.records[0].position.seq_num == 1
+    assert !s.is_open() && s.is_caught_up()
+    assert s.next_action(1.0) is .Some(.Reset(1))
+    assert s.next_action(1.0).is_none()
+}
+
+test "read retries resume rounded wait and continue with full wait after catching up" {
+    let query = s2.read_session.Query { start: s2.numbers.ReadStart {}, stop: s2.numbers.ReadStop { wait: .Some(5) } }
+    let config = s2.read_session.Config { retry: s2.retry.RetryConfig { min_base_delay: 0.0, max_base_delay: 0.0 } }
+    let context = s2.errors.Context { operation: "read", read_only: true }
+    let s = s2.read_session.ReadSession.new(query, config, context)?
+    assert s.start_pull(s2.read_session.Pull {})
+    assert s.next_action(0.0) is .Some(.Open { request: 1, attempt: 1, .. })
+    s.establish(1)
+    assert s.next_action(0.0) is .Some(.Read(1))
+    assert s.receive(1, s2.proto.ReadBatch { records: [], tail: .Some(s2.StreamPosition { seq_num: 0, timestamp: 0 }) }, false, 0.0)
+    assert s.next_action(0.0) is .Some(.Read(1))
+    assert s.cancel_pull()
+    assert s.next_action(1.0) is .Some(.PauseRead(1))
+    assert s.wake_at().is_none()
+    assert s.start_pull(s2.read_session.Pull {})
+    assert s.next_action(1.0) is .Some(.Read(1))
+    s.attempt_error(1, .ConnectionLostError { context, unprocessed: false, message: "disconnected" }, 2.25, 0.0, .None)
+    assert s.next_action(2.25) is .Some(.Reset(1))
+    assert s.next_action(2.25) is .Some(.Open { request: 2, attempt: 2, query, .. }) && query.stop.wait == Option<u64>.Some(3)
+    s.establish(2)
+    assert s.next_action(2.25) is .Some(.Read(2))
+    let batch = s2.proto.ReadBatch {
+        records: [s2.records.SequencedRecord { position: s2.StreamPosition { seq_num: 0, timestamp: 1 }, body: [], headers: [] }],
+        tail: .Some(s2.StreamPosition { seq_num: 1, timestamp: 1 }),
+    }
+    assert s.receive(2, move batch, false, 3.0)
+    assert s.take_item() is .Some(.Record(_))
+    assert s.start_pull(s2.read_session.Pull {})
+    assert s.next_action(4.0) is .Some(.Read(2))
+    assert s.response_end(2, .Clean, 4.0, 0.0)
+    assert s.next_action(4.0) is .Some(.Reset(2))
+    assert s.next_action(4.0) is .Some(.Open { request: 3, attempt: 1, query, .. }) && query.stop.wait == Option<u64>.Some(5)
+    s.client_closed()
+    assert s.take_item() is .Some(.Error(.AbortedError { .. }))
+    assert s.next_action(4.0) is .Some(.Reset(3))
+}

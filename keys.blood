@@ -1,0 +1,20 @@
+namespace s2.keys
+
+pub struct EncryptionKey { priv encoded: str }
+
+pub fn EncryptionKey.from_bytes(bytes: [u8]) -> EncryptionKey fails { s2.errors.S2Error } {
+    if bytes.len == 0 {
+        fail s2.errors.validation("construct encryption key", "key cannot be empty")
+    }
+    EncryptionKey { encoded: std.enc.base64_str(bytes, .Standard) }
+}
+
+pub fn EncryptionKey.from_base64(text: str) -> EncryptionKey fails { s2.errors.S2Error } {
+    let encoded = text.trim()
+    let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(encoded), .Standard, .Strict) catch {
+        std.Malformed { .. } => fail s2.errors.validation("construct encryption key", "expected standard base64")
+    }
+    EncryptionKey.from_bytes(bytes)?
+}
+
+pub fn EncryptionKey.header_value(key: EncryptionKey) -> view str from { key } { key.encoded }

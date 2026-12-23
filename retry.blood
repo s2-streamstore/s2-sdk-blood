@@ -1,0 +1,78 @@
+namespace s2.retry
+
+pub const MAX_RETRY_AFTER_MS: u64 = 60_000
+
+pub fn parse_retry_after_ms(values: [str]) -> Option<u64> {
+    if values.len != 1 { return .None }
+    let value = values[0]
+    let start: u64 = 0
+    let end = value.len()
+    while start < end && is_ows(value.byte(start)) { start += 1 }
+    while start < end && is_ows(value.byte(end - 1)) { end -= 1 }
+    if start == end { return .None }
+    let millis: u64 = 0
+    for i in start..end {
+        let b = value.byte(i)
+        if b < '0' || b > '9' { return .None }
+        millis = std.num.min(millis * 10 + (b - '0').to_u64(), MAX_RETRY_AFTER_MS)
+    }
+    .Some(millis)
+}
+
+priv fn is_ows(b: u8) -> bool { b == ' ' || b == '\t' }
+
+pub enum AppendRetryPolicy { All, NoSideEffects }
+pub enum RetrySafety { Repeatable, Append { policy: AppendRetryPolicy, in_flight: bool }, NonIdempotent }
+pub enum Compression { None, Gzip, Zstd }
+
+pub struct RetryConfig {
+    pub max_attempts: u64 = 3,
+    pub min_base_delay: f64 = 0.1,
+    pub max_base_delay: f64 = 1.0,
+    pub append_retry_policy: AppendRetryPolicy = .All,
+}
+
+pub fn RetryConfig.validate(config: RetryConfig) fails { s2.errors.S2Error } {
+    let operation = "configure client retries"
+    s2.numbers.positive(config.max_attempts, operation, "max_attempts")?
+    s2.numbers.nonnegative_duration(config.min_base_delay, operation, "min_base_delay")?
+    s2.numbers.nonnegative_duration(config.max_base_delay, operation, "max_base_delay")?
+    if config.min_base_delay > config.max_base_delay {
+        fail s2.errors.validation(operation, "min_base_delay cannot exceed max_base_delay")
+    }
+}
+
+pub fn RetryConfig.should_retry(config: RetryConfig, attempts: u64, safety: RetrySafety, error: s2.errors.S2Error) -> bool {
+    if attempts >= config.max_attempts || !error.is_retryable() { return false }
+    match safety {
+        .Repeatable | .Append { policy: .All, .. } => true,
+        .Append { policy: .NoSideEffects, in_flight } => !in_flight || error.has_no_side_effects(),
+        .NonIdempotent => error.has_no_side_effects(),
+    }
+}
+
+pub fn RetryConfig.delay_seconds(config: RetryConfig, retry: u64, jitter: f64, retry_after_ms: Option<u64>) -> f64
+    requires jitter >= 0.0 && jitter <= 1.0
+{
+    let base = config.min_base_delay
+    let step: u64 = 0
+    while step < retry && base > 0.0 && base < config.max_base_delay {
+        base = std.num.min(base * 2.0, config.max_base_delay)
+        step += 1
+    }
+    let floor = std.num.min(retry_after_ms ?? 0, MAX_RETRY_AFTER_MS).to_f64() / 1000.0
+    std.num.max(base + base * jitter, floor)
+}
+
+pub struct ClientSettings {
+    pub connection_timeout: f64 = 3.0,
+    pub request_timeout: f64 = 5.0,
+    pub retry: RetryConfig = RetryConfig {},
+    pub compression: Compression = .None,
+}
+
+pub fn ClientSettings.validate(settings: ClientSettings) fails { s2.errors.S2Error } {
+    s2.numbers.timeout(settings.connection_timeout, "connection_timeout")?
+    s2.numbers.timeout(settings.request_timeout, "request_timeout")?
+    settings.retry.validate()?
+}

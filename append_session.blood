@@ -1,0 +1,344 @@
+namespace s2.append_session
+
+pub enum Status { Open, Closing, Closed, Failed }
+pub enum Submission { Waiting, Accepted, Rejected(s2.errors.S2Error), Canceled }
+pub enum Action {
+    Open { attempt: u64, new_connection: bool },
+    Send(s2.records.AppendBatch),
+    HalfClose,
+    Reset,
+    Retire,
+}
+
+pub struct Config {
+    pub max_unacked_bytes: u64 = s2.records.DEFAULT_MAX_UNACKED_BYTES,
+    pub max_unacked_batches: u64 = std.u64.MAX,
+    pub connection_timeout: f64 = 3.0,
+    pub request_timeout: f64 = 5.0,
+    pub retry: s2.retry.RetryConfig = s2.retry.RetryConfig {},
+}
+
+pub struct State {
+    pub status: Status,
+    pub failure: Option<s2.errors.S2Error>,
+    pub unacked_bytes: u64,
+    pub unacked_batches: u64,
+    pub unacked_records: u64,
+    pub acked_batches: u64,
+    pub acked_records: u64,
+    pub last_ack: Option<s2.proto.AppendAck>,
+}
+
+priv struct Entry {
+    priv batch: Option<s2.records.AppendBatch>,
+    priv submission: Submission,
+    priv outcome: Option<Result<s2.proto.AppendAck, s2.errors.S2Error>>,
+    priv sent: bool,
+    priv uncertain: bool,
+    priv order: u64,
+}
+
+pub struct AppendSession {
+    priv config: Config,
+    priv context: s2.errors.Context,
+    priv state: State,
+    priv entries: Vec<Entry>,
+    priv oldest: u64,
+    priv accepted: u64,
+    priv acked: u64,
+    priv active: bool,
+    priv connected: bool,
+    priv established: bool,
+    priv advised: bool,
+    priv progress: bool,
+    priv fresh: bool,
+    priv attempt: u64,
+    priv next_open: f64,
+    priv deadline: Option<f64>,
+    priv idle_since: Option<f64>,
+    priv advised_at: Option<f64>,
+    priv actions: Vec<Action>,
+}
+
+pub fn AppendSession.new(config: Config, context: s2.errors.Context) -> AppendSession fails { s2.errors.S2Error } {
+    s2.records.validate_session_capacity(config.max_unacked_bytes)?
+    s2.numbers.positive(config.max_unacked_batches, "configure append", "max_unacked_batches")?
+    s2.numbers.timeout(config.connection_timeout, "connection_timeout")?
+    s2.numbers.timeout(config.request_timeout, "request_timeout")?
+    config.retry.validate()?
+    let state = State { status: .Open, failure: .None, unacked_bytes: 0, unacked_batches: 0, unacked_records: 0, acked_batches: 0, acked_records: 0, last_ack: .None }
+    AppendSession { config: config.clone(), context: context.clone(), state, entries: [], oldest: 0, accepted: 0, acked: 0, active: false,
+        connected: false, established: false, advised: false, progress: false, fresh: false, attempt: 1, next_open: 0.0, deadline: .None, idle_since: .None, advised_at: .None, actions: [] }
+}
+
+pub fn AppendSession.state(s: AppendSession) -> State { s.state.clone() }
+pub fn AppendSession.submission(s: AppendSession, id: u64) -> Submission { s.entries[id].submission.clone() }
+pub fn AppendSession.outcome(s: AppendSession, id: u64) -> Option<Result<s2.proto.AppendAck, s2.errors.S2Error>> { s.entries[id].outcome.clone() }
+pub fn AppendSession.flush(s: AppendSession) -> u64 { s.accepted }
+pub fn AppendSession.flushed(s: AppendSession, cut: u64) -> Option<Result<(), s2.errors.S2Error>> {
+    if cut <= s.acked { return .Some(.Ok(())) }
+    if s.state.failure is .Some(error) { return .Some(.Err(error.clone())) }
+    .None
+}
+pub fn AppendSession.closed(s: AppendSession) -> Option<Result<(), s2.errors.S2Error>> {
+    if s.state.failure is .Some(error) { return .Some(.Err(error.clone())) }
+    if s.state.status is .Closed { return .Some(.Ok(())) }
+    .None
+}
+
+priv fn AppendSession.accept_waiters(mut s: AppendSession, now: f64) {
+    if !(s.state.status is .Open) { return }
+    for i in s.oldest..s.entries.len() {
+        if !(s.entries[i].submission is .Waiting) { continue }
+        let .Some(batch) = s.entries[i].batch else { continue }
+        let bytes = batch.metered_bytes()
+        if s.state.unacked_batches == s.config.max_unacked_batches || bytes > s.config.max_unacked_bytes - s.state.unacked_bytes { break }
+        if s.state.unacked_batches == 0 && s.established { s.deadline = .Some(now + s.config.request_timeout) }
+        s.idle_since = .None
+        s.state.unacked_batches += 1
+        s.state.unacked_records += batch.records().len
+        s.state.unacked_bytes += bytes
+        s.accepted += 1
+        s.entries[i].order = s.accepted
+        s.entries[i].submission = .Accepted
+    }
+}
+
+pub fn AppendSession.submit(mut s: AppendSession, move batch: s2.records.AppendBatch, now: f64) -> u64 {
+    let id = s.entries.len()
+    if s.state.status is .Open {
+        s.entries.push(Entry { batch: .Some(batch), submission: .Waiting, outcome: .None, sent: false, uncertain: false, order: 0 })
+        s.accept_waiters(now)
+    } else {
+        let error = s2.errors.S2Error.close_session(s.context, s.state.failure)
+        s.entries.push(Entry { batch: .None, submission: .Rejected(error), outcome: .None, sent: false, uncertain: false, order: 0 })
+    }
+    id
+}
+
+pub fn AppendSession.cancel_submit(mut s: AppendSession, id: u64, now: f64) -> bool {
+    if !(s.entries[id].submission is .Waiting) { return false }
+    s.entries[id].submission = .Canceled
+    s.entries[id].batch = .None
+    s.accept_waiters(now)
+    true
+}
+
+priv fn AppendSession.end_attempt(mut s: AppendSession) {
+    if s.active { s.actions.push(.Reset) }
+    s.active = false
+    s.connected = false
+    s.established = false
+    s.advised = false
+    s.deadline = .None
+    s.idle_since = .None
+}
+
+priv fn AppendSession.reject_waiters(mut s: AppendSession) {
+    for i in s.oldest..s.entries.len() {
+        if s.entries[i].submission is .Waiting {
+            s.entries[i].submission = .Rejected(s2.errors.S2Error.close_session(s.context, s.state.failure))
+            s.entries[i].batch = .None
+        }
+    }
+}
+
+pub fn AppendSession.close(mut s: AppendSession) {
+    if !(s.state.status is .Open) { return }
+    s.state.status = .Closing
+    s.reject_waiters()
+    if s.state.unacked_batches == 0 {
+        s.state.status = .Closed
+        s.end_attempt()
+    }
+}
+
+priv fn AppendSession.fail_session(mut s: AppendSession, error: s2.errors.S2Error) {
+    let any_uncertain = false
+    for i in s.oldest..s.entries.len() {
+        if s.entries[i].batch.is_some() && s.entries[i].uncertain { any_uncertain = true }
+    }
+    let failure = error.finish_append(any_uncertain)
+    s.state.failure = .Some(failure.clone())
+    s.state.status = .Failed
+    let first = true
+    for i in s.oldest..s.entries.len() {
+        if s.entries[i].batch.is_none() || !(s.entries[i].submission is .Accepted) { continue }
+        let outcome = if s.entries[i].uncertain || (s.entries[i].sent && !error.has_no_side_effects()) {
+            error.finish_append(s.entries[i].uncertain)
+        } else if first && error.has_no_side_effects() {
+            error.clone()
+        } else {
+            s2.errors.S2Error.close_session(s.context, .Some(failure.clone()))
+        }
+        s.entries[i].outcome = .Some(.Err(outcome))
+        s.entries[i].batch = .None
+        first = false
+    }
+    s.reject_waiters()
+    s.state.unacked_batches = 0
+    s.state.unacked_records = 0
+    s.state.unacked_bytes = 0
+    s.end_attempt()
+}
+
+pub fn AppendSession.abort(mut s: AppendSession) { s.abort_pending(false) }
+
+pub fn AppendSession.client_closed(mut s: AppendSession) { s.abort() }
+
+pub fn AppendSession.abort_pending(mut s: AppendSession, externally_pending: bool) {
+    if s.closed().is_some() { return }
+    if s.state.unacked_batches == 0 && !externally_pending {
+        s.state.status = .Closed
+        s.reject_waiters()
+        s.end_attempt()
+    } else {
+        s.fail_session(.AbortedError { context: s.context.clone() })
+    }
+}
+
+priv fn AppendSession.has_sent(s: AppendSession) -> bool {
+    for i in s.oldest..s.entries.len() {
+        if s.entries[i].batch.is_some() && s.entries[i].sent { return true }
+    }
+    false
+}
+
+pub fn AppendSession.attempt_error(mut s: AppendSession, error: s2.errors.S2Error, now: f64, jitter: f64, retry_after_ms: Option<u64>) {
+    if !s.active { return }
+    let sent = s.has_sent()
+    let code = if error.server_error() is .Some(server) { server.code ?? "" } else { "" }
+    if code == "server_draining" || code == "hot_server" {
+        s.actions.push(.Retire)
+        s.fresh = true
+    }
+    let planned = s.progress && (code == "server_draining" || (!sent && error.kind() != "ProtocolError" && error.kind() != "TimeoutError"))
+    if planned {
+        s.attempt = 1
+    } else {
+        let safety = s2.retry.RetrySafety.Append { policy: s.config.retry.append_retry_policy.clone(), in_flight: sent }
+        if !s.config.retry.should_retry(s.attempt, safety, error) {
+            s.fail_session(error)
+            return
+        }
+        s.next_open = now + s.config.retry.delay_seconds(s.attempt - 1, jitter, retry_after_ms)
+        s.attempt += 1
+    }
+    for i in s.oldest..s.entries.len() {
+        if s.entries[i].batch.is_some() && s.entries[i].sent {
+            s.entries[i].uncertain = s.entries[i].uncertain || !error.has_no_side_effects()
+            s.entries[i].sent = false
+        }
+    }
+    s.end_attempt()
+}
+
+pub fn AppendSession.response_end(mut s: AppendSession, ending: s2.s2s.End, now: f64, jitter: f64) {
+    match ending {
+        .Clean => s.attempt_error(.ConnectionLostError { context: s.context.clone(), unprocessed: !s.has_sent(), message: "append response ended" }, now, jitter, .None),
+        .Error(error) => s.attempt_error(error, now, jitter, .None),
+    }
+}
+
+pub fn AppendSession.establish(mut s: AppendSession, now: f64) {
+    if !s.active || s.established { return }
+    s.established = true
+    s.connected = true
+    if s.state.unacked_batches > 0 { s.deadline = .Some(now + s.config.request_timeout) }
+}
+
+pub fn AppendSession.connected(mut s: AppendSession, now: f64) {
+    if s.active && !s.connected {
+        s.connected = true
+        s.deadline = .Some(now + s.config.request_timeout)
+    }
+}
+
+pub fn AppendSession.ack(mut s: AppendSession, ack: s2.proto.AppendAck, reconnect_advised: bool, now: f64) {
+    if !s.active { return }
+    let id = s.entries.len()
+    let expected: Option<s2.acks.BatchExpectation> = .None
+    for i in s.oldest..s.entries.len() {
+        if s.entries[i].sent && s.entries[i].batch is .Some(batch) {
+            id = i
+            expected = .Some(s2.acks.BatchExpectation.from_batch(batch))
+            break
+        }
+    }
+    let validation = try s2.acks.validate_session(ack, expected, s.state.last_ack, s.context)
+    if validation is .Err(error) { s.fail_session(error); return }
+    if reconnect_advised {
+        s.actions.push(.Retire)
+        s.fresh = true
+        if !s.advised && now >= (s.advised_at ?? -60.0) + 60.0 {
+            s.advised_at = .Some(now)
+            s.advised = true
+            s.actions.push(.HalfClose)
+        }
+    }
+    let .Some(batch) = s.entries[id].batch else { return }
+    s.state.unacked_bytes -= batch.metered_bytes()
+    s.state.unacked_records -= batch.records().len
+    s.state.acked_records += batch.records().len
+    s.state.unacked_batches -= 1
+    s.state.acked_batches += 1
+    s.state.last_ack = .Some(ack.clone())
+    s.entries[id].outcome = .Some(.Ok(ack.clone()))
+    s.entries[id].batch = .None
+    s.acked = s.entries[id].order
+    s.oldest = id + 1
+    s.progress = true
+    s.attempt = 1
+    s.accept_waiters(now)
+    s.deadline = if s.state.unacked_batches == 0 { .None } else { .Some(now + s.config.request_timeout) }
+    if s.state.unacked_batches == 0 {
+        s.idle_since = .Some(now)
+        if s.state.status is .Closing { s.state.status = .Closed; s.end_attempt(); return }
+    }
+    if s.advised && !s.has_sent() { s.end_attempt() }
+}
+
+pub fn AppendSession.advance(mut s: AppendSession, now: f64, jitter: f64) {
+    if s.deadline is .Some(deadline) {
+        if now >= deadline {
+            let error = if s.connected {
+                s2.errors.S2Error.TimeoutError { context: s.context.clone(), message: "append attempt timed out" }
+            } else {
+                s2.errors.S2Error.ConnectError { context: s.context.clone(), message: "append connection timed out" }
+            }
+            s.attempt_error(error, now, jitter, .None)
+        }
+    }
+    if s.idle_since is .Some(since) {
+        if now >= since + 90.0 { s.end_attempt() }
+    }
+}
+
+pub fn AppendSession.wake_at(s: AppendSession) -> Option<f64> {
+    if s.deadline.is_some() { return s.deadline }
+    if s.idle_since is .Some(since) { return .Some(since + 90.0) }
+    if !s.active && s.state.unacked_batches > 0 { return .Some(s.next_open) }
+    .None
+}
+
+pub fn AppendSession.next_action(mut s: AppendSession, now: f64) -> Option<Action> {
+    if !s.actions.is_empty() { return try s.actions.remove(0) }
+    if s.closed().is_some() { return .None }
+    if !s.active && s.state.unacked_batches > 0 && now >= s.next_open {
+        s.active = true
+        s.progress = false
+        s.deadline = .Some(now + s.config.connection_timeout)
+        let action = Action.Open { attempt: s.attempt, new_connection: s.fresh }
+        s.fresh = false
+        return .Some(action)
+    }
+    if s.established && !s.advised {
+        for i in s.oldest..s.entries.len() {
+            if !s.entries[i].sent && s.entries[i].submission is .Accepted && s.entries[i].batch is .Some(batch) {
+                s.entries[i].sent = true
+                return .Some(.Send(batch.clone()))
+            }
+        }
+    }
+    .None
+}

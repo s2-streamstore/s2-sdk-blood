@@ -1,0 +1,18 @@
+namespace s2.dates
+
+pub fn parse_datetime(text: str) -> std.time.Timestamp fails { s2.errors.S2Error } {
+    std.time.parse_rfc3339(text) catch {
+        std.Malformed { .. } => fail s2.errors.validation("parse date-time", "expected a representable RFC 3339 date-time")
+    }
+}
+
+pub fn metrics_seconds(timestamp: std.time.Timestamp) -> u32 fails { s2.errors.S2Error } {
+    if timestamp.ns < 0 {
+        fail s2.errors.validation("configure metrics", "timestamp is outside the unsigned 32-bit epoch seconds range")
+    }
+    let seconds = timestamp.ns.to_u64() / 1_000_000_000
+    if seconds > std.u32.MAX.to_u64() {
+        fail s2.errors.validation("configure metrics", "timestamp is outside the unsigned 32-bit epoch seconds range")
+    }
+    seconds.to_u32()
+}

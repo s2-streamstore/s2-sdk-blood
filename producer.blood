@@ -1,0 +1,199 @@
+namespace s2.producer
+
+pub struct RecordAck {
+    pub seq_num: u64,
+    pub batch: s2.proto.AppendAck,
+}
+
+priv struct RecordEntry {
+    priv record: Option<s2.records.AppendRecord>,
+    priv submission: s2.append_session.Submission,
+    priv batch: Option<u64>,
+    priv offset: u64,
+}
+
+pub struct Producer {
+    priv accumulator: s2.batching.BatchAccumulator,
+    priv config: s2.records.BatchingConfig,
+    priv session: s2.append_session.AppendSession,
+    priv context: s2.errors.Context,
+    priv entries: Vec<RecordEntry>,
+    priv waiting: u64,
+    priv lingering: Vec<u64>,
+    priv deadline: Option<f64>,
+    priv next_seq: Option<u64>,
+    priv capacity: u64,
+    priv batch_capacity: u64,
+}
+
+pub fn Producer.new(batching: s2.records.BatchingConfig, config: s2.append_session.Config, context: s2.errors.Context) -> Producer fails { s2.errors.S2Error } {
+    batching.validate_producer(config.max_unacked_bytes)?
+    Producer { accumulator: s2.batching.BatchAccumulator.new(batching)?, config: batching.clone(),
+        session: s2.append_session.AppendSession.new(config, context)?, context: context.clone(), entries: [],
+        waiting: 0, lingering: [], deadline: .None, next_seq: batching.match_seq_num, capacity: config.max_unacked_bytes,
+        batch_capacity: config.max_unacked_batches }
+}
+
+pub fn Producer.state(p: Producer) -> s2.append_session.State {
+    let state = p.session.state()
+    if state.status is .Open || state.status is .Closing {
+        state.unacked_bytes += p.accumulator.metered_bytes()
+        state.unacked_records += p.accumulator.count()
+    }
+    state
+}
+
+pub fn Producer.submission(p: Producer, id: u64) -> s2.append_session.Submission {
+    let entry = p.entries[id]
+    if entry.submission is .Waiting {
+        let state = p.session.state()
+        if !(state.status is .Open) { return .Rejected(s2.errors.S2Error.close_session(p.context, state.failure)) }
+    }
+    entry.submission.clone()
+}
+
+pub fn Producer.outcome(p: Producer, id: u64) -> Option<Result<RecordAck, s2.errors.S2Error>> {
+    let entry = p.entries[id]
+    if !(entry.submission is .Accepted) { return .None }
+    if entry.batch is .Some(batch) {
+        if p.session.outcome(batch) is .Some(result) {
+            return match result {
+                .Ok(ack) => {
+                    let .Some(start) = ack.start else { return .None }
+                    .Some(.Ok(RecordAck { seq_num: start.seq_num + entry.offset, batch: ack.clone() }))
+                },
+                .Err(error) => .Some(.Err(error.clone())),
+            }
+        }
+    }
+    let state = p.session.state()
+    if state.status is .Failed || state.status is .Closed {
+        return .Some(.Err(s2.errors.S2Error.close_session(p.context, state.failure)))
+    }
+    .None
+}
+
+priv fn Producer.emit(mut p: Producer, now: f64) fails { s2.errors.S2Error } {
+    let .Some(batch) = p.accumulator.take()? else { return }
+    let id = p.session.submit(batch.clone(), now)
+    for i in 0..p.lingering.len() {
+        let record = p.lingering[i]
+        p.entries[record].batch = .Some(id)
+        p.entries[record].offset = i
+    }
+    p.lingering.clear()
+    p.deadline = .None
+}
+
+priv fn Producer.accept(mut p: Producer, id: u64, record: s2.records.AppendRecord, now: f64) -> bool fails { s2.errors.S2Error } {
+    if p.next_seq is .Some(seq) {
+        if seq == std.u64.MAX { fail s2.errors.validation("submit record", "match_seq_num plus record count overflows") }
+    }
+    if p.accumulator.push(record)? is .Full {
+        p.emit(now)?
+        if p.session.state().unacked_batches == p.batch_capacity { return false }
+        let _ = p.accumulator.push(record)?
+    }
+    if p.next_seq is .Some(seq) { p.next_seq = .Some(seq + 1) }
+    p.entries[id].submission = .Accepted
+    p.entries[id].record = .None
+    p.lingering.push(id)
+    if p.lingering.len() == 1 { p.deadline = .Some(now + p.config.linger) }
+    if p.accumulator.is_full() || p.config.linger == 0.0 { p.emit(now)? }
+    true
+}
+
+priv fn Producer.pump(mut p: Producer, now: f64) {
+    while p.waiting < p.entries.len() && p.session.state().status is .Open {
+        let id = p.waiting
+        let .Some(record) = p.entries[id].record else { p.waiting += 1; continue }
+        let r = record.clone()
+        if r.metered_bytes() > p.capacity - p.state().unacked_bytes || p.session.state().unacked_batches == p.batch_capacity { break }
+        match (try p.accept(id, r, now)) {
+            .Ok(true) => (),
+            .Ok(false) => break,
+            .Err(error) => {
+                p.entries[id].record = .None
+                p.entries[id].submission = .Rejected(error.clone())
+            },
+        }
+        p.waiting += 1
+    }
+}
+
+pub fn Producer.submit(mut p: Producer, move record: s2.records.AppendRecord, now: f64) -> u64 {
+    let id = p.entries.len()
+    let state = p.session.state()
+    let validation = try p.config.validate_record(record)
+    let submission = if !(state.status is .Open) {
+        s2.append_session.Submission.Rejected(s2.errors.S2Error.close_session(p.context, state.failure))
+    } else if validation is .Err(error) {
+        s2.append_session.Submission.Rejected(error.clone())
+    } else {
+        s2.append_session.Submission.Waiting
+    }
+    let pending: Option<s2.records.AppendRecord> = if submission is .Waiting { .Some(record) } else { .None }
+    p.entries.push(RecordEntry { record: pending, submission, batch: .None, offset: 0 })
+    p.pump(now)
+    id
+}
+
+pub fn Producer.cancel_submit(mut p: Producer, id: u64, now: f64) -> bool {
+    if !(p.submission(id) is .Waiting) { return false }
+    p.entries[id].record = .None
+    p.entries[id].submission = .Canceled
+    p.pump(now)
+    true
+}
+
+pub fn Producer.flush(mut p: Producer, now: f64) -> u64 fails { s2.errors.S2Error } {
+    if p.session.closed().is_none() { p.emit(now)? }
+    p.session.flush()
+}
+pub fn Producer.flushed(p: Producer, cut: u64) -> Option<Result<(), s2.errors.S2Error>> { p.session.flushed(cut) }
+pub fn Producer.close(mut p: Producer, now: f64) fails { s2.errors.S2Error } {
+    if p.session.state().status is .Open { p.emit(now)? }
+    p.session.close()
+}
+pub fn Producer.closed(p: Producer) -> Option<Result<(), s2.errors.S2Error>> { p.session.closed() }
+pub fn Producer.abort(mut p: Producer) {
+    p.session.abort_pending(p.accumulator.count() != 0)
+    p.clear_pending()
+}
+pub fn Producer.client_closed(mut p: Producer) { p.abort() }
+
+priv fn Producer.clear_pending(mut p: Producer) {
+    p.accumulator.clear()
+    p.lingering.clear()
+    p.deadline = .None
+    for id in p.waiting..p.entries.len() { p.entries[id].record = .None }
+}
+pub fn Producer.next_action(mut p: Producer, now: f64) -> Option<s2.append_session.Action> { p.session.next_action(now) }
+pub fn Producer.establish(mut p: Producer, now: f64) { p.session.establish(now) }
+pub fn Producer.connected(mut p: Producer, now: f64) { p.session.connected(now) }
+pub fn Producer.ack(mut p: Producer, ack: s2.proto.AppendAck, advised: bool, now: f64) {
+    p.session.ack(ack, advised, now)
+    if p.session.closed().is_some() { p.clear_pending() } else { p.pump(now) }
+}
+pub fn Producer.attempt_error(mut p: Producer, error: s2.errors.S2Error, now: f64, jitter: f64, retry_after_ms: Option<u64>) {
+    p.session.attempt_error(error, now, jitter, retry_after_ms)
+    if p.session.closed().is_some() { p.clear_pending() }
+}
+pub fn Producer.response_end(mut p: Producer, ending: s2.s2s.End, now: f64, jitter: f64) {
+    p.session.response_end(ending, now, jitter)
+    if p.session.closed().is_some() { p.clear_pending() }
+}
+pub fn Producer.advance(mut p: Producer, now: f64, jitter: f64) fails { s2.errors.S2Error } {
+    p.session.advance(now, jitter)
+    if p.session.closed().is_some() { p.clear_pending(); return }
+    if p.session.closed().is_none() && p.deadline is .Some(deadline) {
+        if now >= deadline { p.emit(now)? }
+    }
+}
+
+pub fn Producer.wake_at(p: Producer) -> Option<f64> {
+    let session = p.session.wake_at()
+    if p.session.closed().is_some() { return session }
+    if p.deadline is .Some(linger) { return .Some(std.num.min(linger, session ?? linger)) }
+    session
+}

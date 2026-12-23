@@ -1,0 +1,379 @@
+namespace s2.append_tests
+
+priv struct Driver {
+    priv producer: s2.producer.Producer,
+    priv session: s2.append_session.AppendSession,
+    priv producing: bool,
+    priv ids: Vec<str>,
+    priv tickets: Vec<u64>,
+    priv waits: Vec<str>,
+    priv cuts: Vec<Option<u64>>,
+    priv reset: bool,
+    priv established: bool,
+}
+
+priv fn Driver.index(d: Driver, id: str) -> u64 fails { std.NotFound } {
+    for i in 0..d.ids.len() { if d.ids[i] == id { return i } }
+    fail std.NotFound {}
+}
+
+priv fn Driver.wait_index(d: Driver, id: str) -> Option<u64> {
+    for i in 0..d.waits.len() { if d.waits[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn Driver.action(mut d: Driver) -> Option<s2.append_session.Action> {
+    let result = if d.producing { d.producer.next_action(0.0) } else { d.session.next_action(0.0) }
+    result
+}
+
+priv fn Driver.next_wire(mut d: Driver) -> Option<s2.append_session.Action> {
+    while d.action() is .Some(action) {
+        match action {
+            .Reset => { d.reset = true; d.established = false },
+            .Retire | .HalfClose => (),
+            _ => return .Some(action.clone()),
+        }
+    }
+    .None
+}
+
+priv fn Driver.state(d: Driver) -> s2.append_session.State {
+    if d.producing { d.producer.state() } else { d.session.state() }
+}
+
+priv fn Driver.submission(d: Driver, id: u64) -> s2.append_session.Submission {
+    if d.producing { d.producer.submission(id) } else { d.session.submission(id) }
+}
+
+priv fn Driver.establish(mut d: Driver) -> () {
+    if d.producing { d.producer.establish(0.0) } else { d.session.establish(0.0) }
+}
+
+priv fn Driver.ack(mut d: Driver, ack: s2.proto.AppendAck, advised: bool) -> () {
+    if d.producing { d.producer.ack(ack, advised, 0.0) } else { d.session.ack(ack, advised, 0.0) }
+}
+
+priv fn Driver.error(mut d: Driver, error: s2.errors.S2Error) -> () {
+    if d.producing { d.producer.attempt_error(error, 0.0, 0.0, .None) } else { d.session.attempt_error(error, 0.0, 0.0, .None) }
+}
+
+priv fn Driver.end(mut d: Driver, end: s2.s2s.End) -> () {
+    if d.producing { d.producer.response_end(end, 0.0, 0.0) } else { d.session.response_end(end, 0.0, 0.0) }
+}
+
+priv fn Driver.abort(mut d: Driver) -> () {
+    if d.producing { d.producer.abort() } else { d.session.abort() }
+}
+
+priv fn Driver.client_closed(mut d: Driver) {
+    if d.producing { d.producer.client_closed() } else { d.session.client_closed() }
+}
+
+priv fn Driver.cancel(mut d: Driver, id: u64) -> bool {
+    if d.producing { d.producer.cancel_submit(id, 0.0) } else { d.session.cancel_submit(id, 0.0) }
+}
+
+priv fn Driver.close(mut d: Driver) -> () fails { s2.errors.S2Error } {
+    if d.producing { d.producer.close(0.0)? } else { d.session.close() }
+}
+
+priv fn Driver.flush(mut d: Driver) -> u64 fails { s2.errors.S2Error } {
+    if d.producing { d.producer.flush(0.0)? } else { d.session.flush() }
+}
+
+priv fn Driver.flushed(d: Driver, cut: u64) -> Option<Result<(), s2.errors.S2Error>> {
+    if d.producing { d.producer.flushed(cut) } else { d.session.flushed(cut) }
+}
+
+priv fn Driver.closed(d: Driver) -> Option<Result<(), s2.errors.S2Error>> {
+    if d.producing { d.producer.closed() } else { d.session.closed() }
+}
+
+priv fn decimal(raw: std.json.Cursor, field: str) -> Option<u64> fails { std.json.Bad, std.Malformed, std.Overflow } {
+    if raw.opt_str(field)? is .Some(n) { return .Some(std.num.parse_u64(n)?) }
+    .None
+}
+
+priv fn position(raw: std.json.Cursor, field: str) -> Option<s2.StreamPosition> fails { std.json.Bad, std.Malformed, std.Overflow } {
+    if raw.opt_field(field)? is .Some(item) {
+        return .Some(s2.StreamPosition { seq_num: std.num.parse_u64(item.field("seq_num")?.as_str()?)?, timestamp: std.num.parse_u64(item.field("timestamp")?.as_str()?)? })
+    }
+    .None
+}
+
+priv fn ack_value(raw: std.json.Cursor) -> s2.proto.AppendAck fails { std.json.Bad, std.Malformed, std.Overflow } {
+    s2.proto.AppendAck { start: position(raw, "start")?, end: position(raw, "end")?, tail: position(raw, "tail")? }
+}
+
+priv fn check_error(error: s2.errors.S2Error, want: std.json.Cursor) fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    assert error.kind() == want.field("type")?.as_str()?
+    if want.opt_str("root_cause")? is .Some(kind) { assert error.root_cause().kind() == kind }
+    if want.opt_bool("has_no_side_effects")? is .Some(flag) { assert error.has_no_side_effects() == flag }
+    if want.opt_bool("is_retryable")? is .Some(flag) { assert error.is_retryable() == flag }
+    if want.opt_u64("status")? is .Some(status) {
+        let .Some(server) = error.server_error() else { fail std.NotFound {} }
+        assert server.status.to_u64() == status
+    }
+    if want.opt_str("code")? is .Some(code) {
+        let .Some(server) = error.server_error() else { fail std.NotFound {} }
+        assert server.code == Option<str>.Some(code)
+    }
+    if decimal(want, "assignable_seq_num")? is .Some(seq) {
+        let .SeqNumMismatchError { assignable_seq_num, .. } = error else { fail std.NotFound {} }
+        assert assignable_seq_num == seq
+    }
+    if want.opt_field("failure")? is .Some(nested) {
+        if nested.kind()? is .Null { assert error.failure().is_none() }
+        else {
+            let .Some(inner) = error.failure() else { fail std.NotFound {} }
+            check_error(inner, nested)?
+        }
+    }
+    if want.opt_field("final_attempt_error")? is .Some(nested) {
+        let .Some(inner) = error.final_attempt_error() else { fail std.NotFound {} }
+        check_error(inner, nested)?
+    }
+}
+
+priv fn check_ack(actual: s2.proto.AppendAck, want: std.json.Cursor) fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let expected = ack_value(want)?
+    assert std.bytes.eq(s2.proto.encode_append_ack(actual), s2.proto.encode_append_ack(expected))
+}
+
+priv fn check_state(state: s2.append_session.State, want: std.json.Cursor) fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    if want.opt_str("status")? is .Some(label) {
+        let actual = match state.status { .Open => "open", .Closing => "closing", .Closed => "closed", .Failed => "failed" }
+        assert actual == label
+    }
+    if want.opt_u64("unacked_bytes")? is .Some(n) { assert state.unacked_bytes == n }
+    if want.opt_u64("unacked_records")? is .Some(n) { assert state.unacked_records == n }
+    if want.opt_u64("unacked_batches")? is .Some(n) { assert state.unacked_batches == n }
+    if want.opt_u64("acked_batches")? is .Some(n) { assert state.acked_batches == n }
+    if want.opt_u64("acked_records")? is .Some(n) { assert state.acked_records == n }
+    if want.opt_field("failure")? is .Some(nested) {
+        if nested.kind()? is .Null { assert state.failure.is_none() }
+        else {
+            let .Some(error) = state.failure else { fail std.NotFound {} }
+            check_error(error, nested)?
+        }
+    }
+    if want.opt_field("last_ack")? is .Some(nested) {
+        if nested.kind()? is .Null { assert state.last_ack.is_none() }
+        else {
+            let .Some(ack) = state.last_ack else { fail std.NotFound {} }
+            check_ack(ack, nested)?
+        }
+    }
+}
+
+priv fn make_record(length: u64, timestamp: Option<u64>) -> s2.records.AppendRecord fails { s2.errors.S2Error } {
+    if length > s2.records.MAX_RECORD_BYTES { fail s2.errors.validation("test input", "record too large") }
+    s2.records.AppendRecord.new(std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(length)), [], timestamp)?
+}
+
+priv fn Driver.submit(mut d: Driver, step: std.json.Cursor) -> s2.append_session.Submission fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let id: u64 = 0
+    if d.producing {
+        let length = step.field("body_len")?.as_u64()?
+        let timestamp = decimal(step, "timestamp")?
+        let got = try make_record(length, timestamp)
+        if got is .Err(error) { return .Rejected(error.clone()) }
+        let .Ok(r) = got else { return .Canceled }
+        id = d.producer.submit(r.clone(), 0.0)
+    } else {
+        let raw = step.field("records")?
+        let records: Vec<s2.records.AppendRecord> = []
+        while raw.next_elem()? is .Some(item) {
+            let length = item.field("body_len")?.as_u64()?
+            let timestamp = decimal(item, "timestamp")?
+            let got = try make_record(length, timestamp)
+            if got is .Err(error) { return .Rejected(error.clone()) }
+            let .Ok(r) = got else { return .Canceled }
+            records.push(r.clone())
+        }
+        let seq = decimal(step, "match_seq_num")?
+        let fencing = step.opt_str("fencing_token")?
+        let got = try s2.records.AppendBatch.new(move records, seq, fencing)
+        if got is .Err(error) { return .Rejected(error.clone()) }
+        let .Ok(batch) = got else { return .Canceled }
+        id = d.session.submit(batch.clone(), 0.0)
+    }
+    d.ids.push(step.field("id")?.as_str()?)
+    d.tickets.push(id)
+    d.submission(id)
+}
+
+priv fn Driver.await_ticket(d: Driver, id: u64, want: std.json.Cursor) fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    if want.kind()? is .Str {
+        assert want.as_str()? == "accepted" && d.submission(id) is .Accepted
+        return
+    }
+    if d.submission(id) is .Rejected(error) {
+        check_error(error, want.field("error")?)?
+        return
+    }
+    if d.producing {
+        let .Some(result) = d.producer.outcome(id) else { fail std.NotFound {} }
+        match result {
+            .Ok(record) => {
+                let raw = want.field("record_ack")?
+                assert record.seq_num == std.num.parse_u64(raw.field("seq_num")?.as_str()?)?
+                if raw.opt_field("batch")? is .Some(batch) { check_ack(record.batch, batch)? }
+            },
+            .Err(error) => check_error(error, want.field("error")?)?,
+        }
+    } else {
+        let .Some(result) = d.session.outcome(id) else { fail std.NotFound {} }
+        match result {
+            .Ok(ack) => check_ack(ack, want.field("ack")?)?,
+            .Err(error) => check_error(error, want.field("error")?)?,
+        }
+    }
+}
+
+priv fn check_wait(result: Option<Result<(), s2.errors.S2Error>>, want: std.json.Cursor) fails { std.json.Bad, std.Malformed, std.Overflow, std.NotFound } {
+    let .Some(done) = result else { fail std.NotFound {} }
+    match done {
+        .Ok(_) => assert want.as_str()? == "ok",
+        .Err(error) => check_error(error, want.field("error")?)?,
+    }
+}
+
+priv fn response(raw: std.json.Cursor, context: s2.errors.Context) -> s2.errors.S2Error fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let status = raw.field("status")?.as_u64()?.to_u16()
+    if decimal(raw, "assignable_seq_num")? is .Some(n) {
+        let body = "{\"seq_num_mismatch\":$n}"
+        return s2.errors.from_http_response(context, status, std.bytes.of_str(body))
+    }
+    s2.errors.from_http_response(context, status, raw.raw()?)
+}
+
+priv fn step_bytes(step: std.json.Cursor) -> Vec<u8> fails { std.json.Bad } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(step.raw()?)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn script(move steps: std.json.Cursor) -> Vec<Vec<u8>> fails { std.json.Bad } {
+    let result: Vec<Vec<u8>> = []
+    while steps.next_elem()? is .Some(step) { result.push(step_bytes(step)?) }
+    result
+}
+
+test "append_state.json" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("/home/ubuntu/repos/s2-specs/sdk/vectors/append_state.json")?
+        let cases = std.json.Cursor.new(bytes).field("cases")?
+        let passed: u64 = 0
+        while cases.next_elem()? is .Some(case_) {
+            let name = case_.field("name")?.as_str()?
+            let context = s2.errors.Context { operation: "append" }
+            let policy: s2.retry.AppendRetryPolicy = if case_.opt_str("append_retry_policy")? == Option<str>.Some("no_side_effects") { .NoSideEffects } else { .All }
+            let config = s2.append_session.Config {
+                max_unacked_bytes: case_.u64_or("max_unacked_bytes", s2.records.DEFAULT_MAX_UNACKED_BYTES)?,
+                retry: s2.retry.RetryConfig { max_attempts: case_.u64_or("max_attempts", 3)?, min_base_delay: 0.0, max_base_delay: 0.0, append_retry_policy: policy },
+            }
+            let batching = s2.records.BatchingConfig {
+                max_batch_bytes: case_.u64_or("max_batch_bytes", s2.records.MAX_BATCH_BYTES)?,
+                max_batch_records: case_.u64_or("max_batch_records", s2.records.MAX_BATCH_RECORDS)?,
+                match_seq_num: decimal(case_, "match_seq_num")?,
+                linger: 60.0,
+            }
+            let producing = case_.field("mode")?.as_str()? == "producer"
+            let producer_config = if producing { config.clone() } else { s2.append_session.Config {} }
+            let d = Driver { producer: s2.producer.Producer.new(batching, producer_config, context)?, session: s2.append_session.AppendSession.new(config, context)?,
+                producing, ids: [], tickets: [], waits: [], cuts: [], reset: false, established: false }
+            let steps = case_.field("steps")?
+            let selected = if steps.kind()? is .Object { script(steps.field("if_representable")?)? } else { script(steps)? }
+            for raw_step in selected {
+                let step = std.json.Cursor.new(raw_step)
+                let op = step.field("op")?.as_str()?
+                match op {
+                    "submit" => {
+                        let result = d.submit(step)?
+                        let want = step.field("expect")?
+                        match result {
+                            .Accepted => assert want.as_str()? == "accepted",
+                            .Waiting => assert want.as_str()? == "pending",
+                            .Rejected(error) => check_error(error, want.field("error")?)?,
+                            .Canceled => assert false,
+                        }
+                        if step.opt_field("state")? is .Some(raw) { check_state(d.state(), raw)? }
+                    },
+                    "cancel_submit" => {
+                        let id = d.index(step.field("id")?.as_str()?)?
+                        assert d.cancel(d.tickets[id])
+                    },
+                    "expect_request" => {
+                        let action = d.next_wire()
+                        let .Some(.Open { attempt, new_connection }) = action else {
+                            assert (name.clone(), false) == (name.clone(), true)
+                            fail std.NotFound {}
+                        }
+                        assert attempt == step.field("attempt")?.as_u64()?
+                        if step.opt_bool("new_connection")? == Option<bool>.Some(true) { assert new_connection }
+                        d.reset = false
+                        if step.opt_field("response")? is .Some(raw) { d.error(response(raw, context)?) }
+                        else { d.establish(); d.established = true }
+                    },
+                    "expect_send" => {
+                        let .Some(.Send(batch)) = d.next_wire() else { fail std.NotFound {} }
+                        assert batch.records().len == step.field("record_count")?.as_u64()?
+                        assert batch.match_seq_num() == decimal(step, "match_seq_num")?
+                        assert batch.fencing_token() == step.opt_str("fencing_token")?
+                    },
+                    "expect_attempt_closed" => {
+                        while !d.reset {
+                            let .Some(action) = d.action() else { fail std.NotFound {} }
+                            match action {
+                                .Reset => { d.reset = true; d.established = false },
+                                .HalfClose | .Retire => (),
+                                _ => assert false,
+                            }
+                        }
+                    },
+                    "send_ack" => d.ack(ack_value(step)?, step.opt_bool("reconnect_advised")? ?? false),
+                    "send_error" => d.error(response(step, context)?),
+                    "disconnect" | "send_truncated_end" => d.end(.Error(.ConnectionLostError { context: context.clone(), unprocessed: false, message: "connection lost" })),
+                    "send_clean_end" => d.end(.Clean),
+                    "send_malformed_frame" => d.end(.Error(.ProtocolError { context: context.clone(), message: "malformed append response" })),
+                    "abort" => d.abort(),
+                    "client_close" => d.client_closed(),
+                    "check" => check_state(d.state(), step.field("expect")?)?,
+                    "close" | "flush" => {
+                        let cut: Option<u64> = if step.field("op")?.as_str()? == "flush" { .Some(d.flush()?) } else { d.close()?; .None }
+                        let result = if cut is .Some(n) { d.flushed(n) } else { d.closed() }
+                        if step.opt_bool("pending")? == Option<bool>.Some(true) {
+                            assert result.is_none()
+                            d.waits.push(step.field("id")?.as_str()?)
+                            d.cuts.push(cut)
+                        } else { check_wait(result, step.field("expect")?)? }
+                        if step.opt_field("state")? is .Some(raw) { check_state(d.state(), raw)? }
+                    },
+                    "await" => {
+                        let id = step.field("id")?.as_str()?
+                        let want = step.field("expect")?
+                        if case_.opt_bool("connect_error")? == Option<bool>.Some(true) {
+                            while d.next_wire() is .Some(.Open { .. }) {
+                                d.error(.ConnectError { context: context.clone(), message: "scripted connection refusal" })
+                            }
+                        }
+                        if d.wait_index(id) is .Some(i) {
+                            let result = if d.cuts[i] is .Some(n) { d.flushed(n) } else { d.closed() }
+                            check_wait(result, want)?
+                        } else {
+                            let ticket = d.tickets[d.index(id)?]
+                            d.await_ticket(ticket, want)?
+                        }
+                        if step.opt_field("state")? is .Some(raw) { check_state(d.state(), raw)? }
+                    },
+                    _ => assert false,
+                }
+            }
+            assert (name.clone(), d.next_wire().is_none()) == (name.clone(), true)
+            passed += 1
+        }
+        std.sys.Stdio.write_out("append_state.json: $passed passed, 0 skipped\n")?
+    }
+}

@@ -1,0 +1,162 @@
+namespace s2.endpoints
+
+pub struct Endpoints {
+    priv scheme: str,
+    priv account: str,
+    priv basin: str,
+    priv basin_template: bool,
+}
+
+pub struct BasinEndpoint {
+    pub origin: str,
+    pub basin_header: Option<str>,
+}
+
+priv struct Parsed {
+    priv scheme: str,
+    priv authority: str,
+    priv template: bool,
+}
+
+priv fn invalid() -> s2.errors.S2Error {
+    s2.errors.validation("configure endpoints", "expected HTTP(S) origins with valid hosts and ports")
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn valid_ipv4(labels: Vec<str>) -> bool {
+    if labels.len() != 4 { return false }
+    for label in labels {
+        if !all_digits(label) || (label.len() > 1 && label.starts_with("0")) { return false }
+        if (std.num.parse_u64(label) ?? 256) > 255 { return false }
+    }
+    true
+}
+
+priv fn valid_dns_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+    for b in std.bytes.of_str(label) {
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !alpha && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn parse(input: str, allow_template: bool) -> Parsed fails { s2.errors.S2Error } {
+    let scheme = "https"
+    let authority = input.clone()
+    if (try input.find("://")).ok() is .Some(at) {
+        let prefix = input[0..at].clone()
+        scheme = std.text.ascii_lower_str(prefix).clone()
+        authority = input[(at + 3)..].clone()
+    }
+    if scheme != "http" && scheme != "https" { fail invalid() }
+    if authority.ends_with("/") { authority = authority[0..(authority.len() - 1)].clone() }
+    let template = allow_template && authority.starts_with("{basin}.")
+    if template { authority = authority[8..].clone() }
+    let host_end = authority.len()
+    if authority.starts_with("[") {
+        let close = authority.find("]") catch { NotFound { .. } => fail invalid() }
+        host_end = close + 1
+    } else if (try authority.find(":")).ok() is .Some(at) {
+        host_end = at
+    }
+    let raw_host = authority[0..host_end].clone()
+    let host = std.text.ascii_lower_str(raw_host).clone()
+    let suffix = authority[host_end..]
+    let port: Option<u64> = .None
+    if !suffix.is_empty() {
+        if !suffix.starts_with(":") || !all_digits(suffix[1..]) { fail invalid() }
+        let n = std.num.parse_u64(suffix[1..]) ?? 0
+        if n == 0 || n > 65535 { fail invalid() }
+        port = .Some(n)
+    }
+    if host.starts_with("[") {
+        if template { fail invalid() }
+        let _ = std.url.parse("https://$host") catch { std.Malformed { .. } => fail invalid() }
+    } else {
+        let trailing_dot = host.ends_with(".")
+        let dns = if trailing_dot { host[0..(host.len() - 1)].clone() } else { host.clone() }
+        let labels = dns.split(".")
+        if labels.is_empty() || dns.len() > 253 { fail invalid() }
+        if all_digits(labels[labels.len() - 1]) {
+            if template || trailing_dot || !valid_ipv4(labels) { fail invalid() }
+        } else {
+            for label in labels {
+                if !valid_dns_label(label) { fail invalid() }
+            }
+        }
+    }
+    let canonical = if port is .Some(n) { "$host:$n" } else { host }
+    Parsed { scheme, authority: canonical, template }
+}
+
+pub fn Endpoints.defaults() -> Endpoints {
+    Endpoints { scheme: "https", account: "a.s2.dev", basin: "b.s2.dev", basin_template: true }
+}
+
+pub fn Endpoints.new(account: str, basin: str) -> Endpoints fails { s2.errors.S2Error } {
+    let a = parse(account, false)?
+    let b = parse(basin, true)?
+    if a.scheme != b.scheme { fail s2.errors.validation("configure endpoints", "account and basin schemes must match") }
+    Endpoints { scheme: a.scheme.clone(), account: a.authority.clone(), basin: b.authority.clone(), basin_template: b.template }
+}
+
+pub fn Endpoints.account_origin(endpoints: Endpoints) -> str {
+    "${endpoints.scheme}://${endpoints.account}"
+}
+
+pub fn Endpoints.for_basin(endpoints: Endpoints, basin: s2.names.BasinName) -> BasinEndpoint {
+    let name = basin.as_str()
+    if endpoints.basin_template {
+        BasinEndpoint { origin: "${endpoints.scheme}://$name.${endpoints.basin}", basin_header: .None }
+    } else {
+        BasinEndpoint { origin: "${endpoints.scheme}://${endpoints.basin}", basin_header: .Some(name.to_owned()) }
+    }
+}
+
+pub struct ClientConfig {
+    priv token: str,
+    pub endpoints: Endpoints,
+    priv settings: s2.retry.ClientSettings,
+}
+
+pub fn ClientConfig.new(token: str, endpoints: Endpoints) -> ClientConfig fails { s2.errors.S2Error } {
+    ClientConfig.with_settings(token, endpoints, s2.retry.ClientSettings {})?
+}
+
+pub fn ClientConfig.with_settings(token: str, endpoints: Endpoints, settings: s2.retry.ClientSettings) -> ClientConfig fails { s2.errors.S2Error } {
+    if token.is_empty() {
+        fail s2.errors.validation("configure client", "access token cannot be empty")
+    }
+    for b in std.bytes.of_str(token) {
+        if (b < 32 && b != '\t') || b == 127 {
+            fail s2.errors.validation("configure client", "access token contains an invalid HTTP header character")
+        }
+    }
+    settings.validate()?
+    ClientConfig { token: token.clone(), endpoints: endpoints.clone(), settings: settings.clone() }
+}
+
+pub fn ClientConfig.resolve_env(token: Option<str>, account: Option<str>, basin: Option<str>) -> ClientConfig fails { s2.errors.S2Error } {
+    let a = account ?? ""
+    let b = basin ?? ""
+    if a.is_empty() != b.is_empty() {
+        fail s2.errors.validation("configure client from environment", "set both endpoint variables or neither")
+    }
+    let endpoints = if a.is_empty() { Endpoints.defaults() } else { Endpoints.new(a, b)? }
+    ClientConfig.new(token ?? "", endpoints)?
+}
+
+pub fn ClientConfig.from_env() -> ClientConfig needs { std.sys.Env } fails { s2.errors.S2Error } {
+    ClientConfig.resolve_env(std.sys.Env.var("S2_ACCESS_TOKEN"), std.sys.Env.var("S2_ACCOUNT_ENDPOINT"), std.sys.Env.var("S2_BASIN_ENDPOINT"))?
+}
+
+pub fn ClientConfig.authorization(config: ClientConfig) -> str { "Bearer ${config.token}" }
+pub fn ClientConfig.settings(config: ClientConfig) -> s2.retry.ClientSettings { config.settings.clone() }

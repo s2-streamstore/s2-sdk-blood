@@ -1,0 +1,62 @@
+namespace s2.proto_tests
+
+test "all seven s2.v1 protobuf messages round-trip canonical wire" {
+    let stream_position = std.enc.hex_decode_vec("08011002")?
+    let encoded_stream_position = s2.proto.encode_stream_position(s2.proto.decode_stream_position(stream_position)?)
+    assert std.bytes.eq(encoded_stream_position, stream_position)
+    let header = std.enc.hex_decode_vec("0a02ff001201fe")?
+    let encoded_header = s2.proto.encode_header(s2.proto.decode_header(header)?)
+    assert std.bytes.eq(encoded_header, header)
+    let append_record = std.enc.hex_decode_vec("080012030a01611a01ff")?
+    let encoded_append_record = s2.proto.encode_append_record(s2.proto.decode_append_record(append_record)?)
+    assert std.bytes.eq(encoded_append_record, append_record)
+    let append_input = std.enc.hex_decode_vec("0a0208000a031a01ff10001a00")?
+    let encoded_append_input = s2.proto.encode_append_input(s2.proto.decode_append_input(append_input)?)
+    assert std.bytes.eq(encoded_append_input, append_input)
+    let append_ack = std.enc.hex_decode_vec("0a001204080110021a0408021003")?
+    let encoded_append_ack = s2.proto.encode_append_ack(s2.proto.decode_append_ack(append_ack)?)
+    assert std.bytes.eq(encoded_append_ack, append_ack)
+    let sequenced_record = std.enc.hex_decode_vec("080110021a002201ff")?
+    let encoded_sequenced_record = s2.proto.encode_sequenced_record(s2.proto.decode_sequenced_record(sequenced_record)?)
+    assert std.bytes.eq(encoded_sequenced_record, sequenced_record)
+    let read_batch = std.enc.hex_decode_vec("0a04080110021200")?
+    let encoded_read_batch = s2.proto.encode_read_batch(s2.proto.decode_read_batch(read_batch)?)
+    assert std.bytes.eq(encoded_read_batch, read_batch)
+}
+
+test "protobuf preserves optional defaults and skips unknown fields at each depth" {
+    let wire = std.enc.hex_decode_vec("0a0708009806011a0010001a00a20602abcdab060801ac06")?
+    let got = s2.proto.decode_append_input(wire)?
+    assert got.records.len() == 1
+    assert got.records[0].timestamp == Option<u64>.Some(0)
+    assert got.match_seq_num == Option<u64>.Some(0)
+    assert got.fencing_token == Option<str>.Some("")
+    assert std.enc.hex_str(s2.proto.encode_append_input(got)) == "0a02080010001a00"
+    let merged = s2.proto.decode_append_ack(std.enc.hex_decode_vec("0a0208010a021002")?)?
+    let .Some(start) = merged.start else { assert false; return }
+    assert start.seq_num == 1 && start.timestamp == 2
+    assert merged.end.is_none() && merged.tail.is_none()
+    let empty = s2.proto.decode_read_batch([])?
+    assert empty.records.is_empty() && empty.tail.is_none()
+    assert s2.proto.encode_read_batch(empty).is_empty()
+}
+
+test "protobuf rejects malformed wire and preserves full-width integers" {
+    let overflow = std.enc.hex_decode_vec("08ffffffffffffffffff02")?
+    let bad_string = std.enc.hex_decode_vec("1a01ff")?
+    assert (try s2.proto.decode_stream_position(overflow)).is_err()
+    assert (try s2.proto.decode_append_input(bad_string)).is_err()
+    assert (try s2.proto.decode_append_ack([10u8, 2, 8])).is_err()
+    let position = s2.StreamPosition { seq_num: std.u64.MAX, timestamp: std.u64.MAX }
+    let decoded = s2.proto.decode_stream_position(s2.proto.encode_stream_position(position))?
+    assert decoded.seq_num == std.u64.MAX && decoded.timestamp == std.u64.MAX
+}
+
+test "validated append batches convert to wire messages and ack expectations" {
+    let record = s2.records.AppendRecord.new([255u8], [s2.records.Header { name: [97u8], value: [1u8] }], .Some(0))?
+    let batch = s2.records.AppendBatch.new([record], .Some(42), .Some(""))?
+    let input = s2.proto.AppendInput.from_batch(batch)
+    assert std.enc.hex_str(s2.proto.encode_append_input(input)) == "0a0d080012060a01611201011a01ff102a1a00"
+    let expected = s2.acks.BatchExpectation.from_batch(batch)
+    assert expected.record_count == 1 && expected.match_seq_num == Option<u64>.Some(42)
+}

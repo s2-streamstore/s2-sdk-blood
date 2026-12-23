@@ -1,0 +1,246 @@
+namespace s2.errors
+
+pub struct Context {
+    pub operation: str,
+    pub basin: Option<str> = .None,
+    pub stream: Option<str> = .None,
+    pub attempts: u64 = 1,
+    pub read_only: bool = false,
+}
+
+pub struct ServerError {
+    pub context: Context,
+    pub status: u16,
+    pub code: Option<str>,
+    pub message: str,
+}
+
+pub enum S2Error {
+    ValidationError { operation: str, message: str },
+    ServerError(ServerError),
+    SeqNumMismatchError { server: ServerError, assignable_seq_num: u64 },
+    FencingTokenMismatchError { server: ServerError, current_fencing_token: str },
+    ReadUnwrittenError { server: ServerError, tail: s2.StreamPosition },
+    ConnectError { context: Context, message: str },
+    ConnectionLostError { context: Context, unprocessed: bool, message: str },
+    TimeoutError { context: Context, message: str },
+    ProtocolError { context: Context, message: str },
+    ClientClosedError { context: Context },
+    AbortedError { context: Context },
+    SessionClosedError { context: Context, failure: Option<Box<S2Error>> },
+    IndefiniteAppendError { final_attempt_error: Self },
+}
+
+pub fn validation(operation: str, message: str) -> S2Error {
+    .ValidationError { operation: operation.clone(), message: message.clone() }
+}
+
+pub fn S2Error.server_error(error: S2Error) -> Option<ServerError> {
+    match error {
+        .ServerError(server) | .SeqNumMismatchError { server, .. } |
+        .FencingTokenMismatchError { server, .. } | .ReadUnwrittenError { server, .. } => .Some(server.clone()),
+        _ => .None,
+    }
+}
+
+pub fn S2Error.kind(error: S2Error) -> str {
+    match error {
+        .ValidationError { .. } => "ValidationError",
+        .ServerError(_) => "ServerError",
+        .SeqNumMismatchError { .. } => "SeqNumMismatchError",
+        .FencingTokenMismatchError { .. } => "FencingTokenMismatchError",
+        .ReadUnwrittenError { .. } => "ReadUnwrittenError",
+        .ConnectError { .. } => "ConnectError",
+        .ConnectionLostError { .. } => "ConnectionLostError",
+        .TimeoutError { .. } => "TimeoutError",
+        .ProtocolError { .. } => "ProtocolError",
+        .ClientClosedError { .. } => "ClientClosedError",
+        .AbortedError { .. } => "AbortedError",
+        .SessionClosedError { .. } => "SessionClosedError",
+        .IndefiniteAppendError { .. } => "IndefiniteAppendError",
+    }
+}
+
+pub fn S2Error.root_cause(error: S2Error) -> S2Error {
+    match error {
+        .IndefiniteAppendError { final_attempt_error } => final_attempt_error.root_cause(),
+        .SessionClosedError { failure, .. } => {
+            if failure is .Some(inner) { inner.view().root_cause() } else { error.clone() }
+        },
+        _ => error.clone(),
+    }
+}
+
+pub fn S2Error.close_session(context: Context, failure: Option<S2Error>) -> S2Error {
+    let boxed: Option<Box<S2Error>> = if failure is .Some(inner) { .Some(Box.new(inner.clone())) } else { .None }
+    .SessionClosedError { context: context.clone(), failure: boxed }
+}
+
+pub fn S2Error.failure(error: S2Error) -> Option<S2Error> {
+    if error is .SessionClosedError { failure, .. } {
+        if failure is .Some(inner) { return .Some(inner.get()) }
+    }
+    .None
+}
+
+pub fn S2Error.final_attempt_error(error: S2Error) -> Option<S2Error> {
+    if error is .IndefiniteAppendError { final_attempt_error } { .Some(final_attempt_error.clone()) } else { .None }
+}
+
+pub fn S2Error.finish_append(error: S2Error, earlier_indefinite_attempt: bool) -> S2Error {
+    if earlier_indefinite_attempt && error.has_no_side_effects() && error.kind() != "SessionClosedError" {
+        .IndefiniteAppendError { final_attempt_error: error.clone() }
+    } else {
+        error.clone()
+    }
+}
+
+pub struct CodeSemantics {
+    pub status: u16,
+    pub retryable: bool,
+    pub definite: bool,
+}
+
+priv fn semantics(status: u16, retryable: bool, definite: bool) -> Option<CodeSemantics> {
+    .Some(CodeSemantics { status, retryable, definite })
+}
+
+pub fn code_semantics(code: str) -> Option<CodeSemantics> {
+    match code {
+        "bad_frame" | "bad_header" | "bad_json" | "bad_path" | "bad_proto" | "bad_query" | "decryption_failed" => semantics(400, false, true),
+        "authn" => semantics(401, false, true),
+        "network_policy_denied" | "permission_denied" | "quota_exhausted" => semantics(403, false, true),
+        "access_token_not_found" | "basin_not_found" | "export_not_found" | "network_policy_not_found" | "stream_not_found" => semantics(404, false, true),
+        "request_timeout" => semantics(408, true, false),
+        "basin_deletion_pending" | "basin_export_conflict" | "basin_import_pending" | "network_policy_in_use" | "resource_already_exists" | "stream_deletion_pending" => semantics(409, false, true),
+        "transaction_conflict" => semantics(409, true, true),
+        "invalid" => semantics(422, false, true),
+        "rate_limited" => semantics(429, true, true),
+        "client_hangup" => semantics(499, false, false),
+        "other" | "storage" => semantics(500, true, false),
+        "not_implemented" => semantics(501, false, true),
+        "hot_server" => semantics(502, true, true),
+        "server_draining" | "unprocessed" => semantics(503, true, true),
+        "unavailable" => semantics(503, true, false),
+        "upstream_timeout" => semantics(504, true, false),
+        _ => .None,
+    }
+}
+
+priv fn ServerError.classification(server: ServerError) -> Option<CodeSemantics> {
+    if server.code is .Some(code) {
+        if code_semantics(code) is .Some(found) {
+            if found.status == server.status { return .Some(found) }
+        }
+    }
+    .None
+}
+
+pub fn S2Error.is_retryable(error: S2Error) -> bool {
+    if error.server_error() is .Some(server) {
+        if server.classification() is .Some(found) { return found.retryable }
+        return match server.status { 408 | 429 | 500 | 502 | 503 | 504 => true, _ => false }
+    }
+    match error {
+        .ConnectError { .. } | .ConnectionLostError { .. } | .TimeoutError { .. } => true,
+        .IndefiniteAppendError { final_attempt_error } => final_attempt_error.is_retryable(),
+        _ => false,
+    }
+}
+
+pub fn S2Error.has_no_side_effects(error: S2Error) -> bool {
+    if error.server_error() is .Some(server) {
+        if server.context.read_only || server.status == 412 { return true }
+        if server.classification() is .Some(found) { return found.definite }
+        return false
+    }
+    match error {
+        .ValidationError { .. } | .ConnectError { .. } | .ClientClosedError { .. } | .SessionClosedError { .. } => true,
+        .ConnectionLostError { context, unprocessed, .. } => context.read_only || unprocessed,
+        .TimeoutError { context, .. } | .ProtocolError { context, .. } | .AbortedError { context } => context.read_only,
+        _ => false,
+    }
+}
+
+priv fn Context.describe(context: Context, message: str) -> str {
+    let text = context.operation.clone()
+    if context.basin is .Some(name) { text.push(" basin=$name") }
+    if context.stream is .Some(name) { text.push(" stream=$name") }
+    if context.attempts > 1 { text.push(" (${context.attempts} attempts)") }
+    text.push(": $message")
+    text
+}
+
+pub fn S2Error.message(error: S2Error) -> str {
+    if error.server_error() is .Some(server) { return server.context.describe(server.message) }
+    match error {
+        .ValidationError { operation, message } => "$operation: $message",
+        .ConnectError { context, message } | .ConnectionLostError { context, message, .. } |
+        .TimeoutError { context, message } | .ProtocolError { context, message } => context.describe(message),
+        .ClientClosedError { context } => context.describe("client is closed"),
+        .AbortedError { context } => context.describe("aborted"),
+        .SessionClosedError { context, failure } => {
+            if failure is .Some(inner) { context.describe("session is closed: ${inner.view().message()}") }
+            else { context.describe("session is closed") }
+        },
+        .IndefiniteAppendError { final_attempt_error } => "append may have taken effect: ${final_attempt_error.message()}",
+        _ => error.kind(),
+    }
+}
+
+priv fn parse_object(body: [u8]) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(body)
+    let .Some(doc) = docs.next_doc()? else { return .None }
+    if !(doc.kind()? is .Object) { return .None }
+    if !docs.at_end() { return .None }
+    .Some(std.json.Cursor.new(body))
+}
+
+priv fn typed_error(server: ServerError, body: std.json.Cursor) -> Option<S2Error> {
+    if server.status == 412 {
+        if (body.opt_u64("seq_num_mismatch") ?? .None) is .Some(n) {
+            return .Some(.SeqNumMismatchError { server: server.clone(), assignable_seq_num: n })
+        }
+        if (body.opt_str("fencing_token_mismatch") ?? .None) is .Some(token) {
+            return .Some(.FencingTokenMismatchError { server: server.clone(), current_fencing_token: token })
+        }
+    }
+    if server.status == 416 {
+        if (body.opt_field("tail") ?? .None) is .Some(tail) {
+            if (tail.opt_u64("seq_num") ?? .None) is .Some(seq_num) {
+                if (tail.opt_u64("timestamp") ?? .None) is .Some(timestamp) {
+                    return .Some(.ReadUnwrittenError { server: server.clone(), tail: s2.StreamPosition { seq_num, timestamp } })
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn from_http_response(context: Context, status: u16, body: [u8]) -> S2Error {
+    let .Some(message) = (try std.text.from_utf8_slice(body)).ok() else {
+        return .ServerError(ServerError { context: context.clone(), status, code: .None, message: "$status" })
+    }
+    if body.len == 0 {
+        return .ServerError(ServerError { context: context.clone(), status, code: .None, message: "$status" })
+    }
+    let server = ServerError { context: context.clone(), status, code: .None, message }
+    if (parse_object(body) ?? .None) is .Some(doc) {
+        if (doc.opt_str("code") ?? .None) is .Some(code) {
+            if (doc.opt_str("message") ?? .None) is .Some(raw_message) {
+                server.code = .Some(code)
+                server.message = raw_message
+            }
+        }
+        if typed_error(server, doc) is .Some(error) { return error }
+    }
+    .ServerError(server)
+}
+
+pub fn from_terminal_status(context: Context, status: u16, body: [u8]) -> S2Error {
+    if status < 300 || status > 599 {
+        .ProtocolError { context: context.clone(), message: "invalid terminal HTTP status $status" }
+    } else {
+        from_http_response(context, status, body)
+    }
+}

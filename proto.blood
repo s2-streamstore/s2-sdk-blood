@@ -1,0 +1,291 @@
+namespace s2.proto
+
+pub struct AppendRecord {
+    pub timestamp: Option<u64>,
+    pub headers: Vec<s2.records.Header>,
+    pub body: Vec<u8>,
+}
+
+pub struct AppendInput {
+    pub records: Vec<AppendRecord>,
+    pub match_seq_num: Option<u64>,
+    pub fencing_token: Option<str>,
+}
+
+@derive(std.Json)
+pub struct AppendAck {
+    pub start: Option<s2.StreamPosition>,
+    pub end: Option<s2.StreamPosition>,
+    pub tail: Option<s2.StreamPosition>,
+}
+
+pub struct ReadBatch {
+    pub records: Vec<s2.records.SequencedRecord>,
+    pub tail: Option<s2.StreamPosition>,
+}
+
+pub fn AppendInput.from_batch(batch: s2.records.AppendBatch) -> AppendInput {
+    let records: Vec<AppendRecord> = []
+    for record in batch.records() {
+        let headers: Vec<s2.records.Header> = []
+        for header in record.headers() { headers.push(header.clone()) }
+        let body = std.bytes.Bytes.with_capacity(record.body().len)
+        body.push_bytes(record.body())
+        records.push(AppendRecord { timestamp: record.timestamp(), headers, body: std.bytes.Bytes.into_vec(move body) })
+    }
+    AppendInput { records, match_seq_num: batch.match_seq_num(), fencing_token: batch.fencing_token() }
+}
+
+pub fn encode_stream_position(msg: s2.StreamPosition) -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_stream_position(mut w, msg)
+    w.finish()
+}
+
+priv fn write_stream_position(mut w: proto.Writer, msg: s2.StreamPosition) {
+    w.uint64(1, msg.seq_num)
+    w.uint64(2, msg.timestamp)
+}
+
+pub fn decode_stream_position(data: [u8]) -> s2.StreamPosition fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    read_stream_position(move r, data, empty_position())?
+}
+
+priv fn empty_position() -> s2.StreamPosition { s2.StreamPosition { seq_num: 0, timestamp: 0 } }
+
+priv fn read_stream_position(move r: proto.Reader, data: [u8], move msg: s2.StreamPosition) -> s2.StreamPosition fails { proto.Error } {
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1 => msg.seq_num = r.uint64(data, field)?,
+            2 => msg.timestamp = r.uint64(data, field)?,
+            _ => (),
+        }
+    }
+    msg
+}
+
+pub fn encode_header(msg: s2.records.Header) -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_header(mut w, msg)
+    w.finish()
+}
+
+priv fn write_header(mut w: proto.Writer, msg: s2.records.Header) {
+    w.bytes(1, msg.name)
+    w.bytes(2, msg.value)
+}
+
+pub fn decode_header(data: [u8]) -> s2.records.Header fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    read_header(move r, data)?
+}
+
+priv fn read_header(move r: proto.Reader, data: [u8]) -> s2.records.Header fails { proto.Error } {
+    let msg = s2.records.Header { name: [], value: [] }
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1 => msg.name = r.bytes(data, field)?,
+            2 => msg.value = r.bytes(data, field)?,
+            _ => (),
+        }
+    }
+    msg
+}
+
+pub fn encode_append_record(msg: AppendRecord) -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_append_record(mut w, msg)
+    w.finish()
+}
+
+priv fn write_append_record(mut w: proto.Writer, msg: AppendRecord) {
+    if msg.timestamp is .Some(value) { w.present_uint64(1, value) }
+    for value in msg.headers {
+        let at = w.begin_message(2)
+        write_header(mut w, value)
+        w.end_message(2, at)
+    }
+    w.bytes(3, msg.body)
+}
+
+pub fn decode_append_record(data: [u8]) -> AppendRecord fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    read_append_record(move r, data)?
+}
+
+priv fn read_append_record(move r: proto.Reader, data: [u8]) -> AppendRecord fails { proto.Error } {
+    let msg = AppendRecord { timestamp: .None, headers: [], body: [] }
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1 => msg.timestamp = .Some(r.uint64(data, field)?),
+            2 => msg.headers.push(read_header(r.child(data, field)?, data)?),
+            3 => msg.body = r.bytes(data, field)?,
+            _ => (),
+        }
+    }
+    msg
+}
+
+pub fn encode_append_input(msg: AppendInput) -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_append_input(mut w, msg)
+    w.finish()
+}
+
+priv fn write_append_input(mut w: proto.Writer, msg: AppendInput) {
+    for value in msg.records {
+        let at = w.begin_message(1)
+        write_append_record(mut w, value)
+        w.end_message(1, at)
+    }
+    if msg.match_seq_num is .Some(value) { w.present_uint64(2, value) }
+    if msg.fencing_token is .Some(value) { w.present_string(3, value) }
+}
+
+pub fn decode_append_input(data: [u8]) -> AppendInput fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    read_append_input(move r, data)?
+}
+
+priv fn read_append_input(move r: proto.Reader, data: [u8]) -> AppendInput fails { proto.Error } {
+    let msg = AppendInput { records: [], match_seq_num: .None, fencing_token: .None }
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1 => msg.records.push(read_append_record(r.child(data, field)?, data)?),
+            2 => msg.match_seq_num = .Some(r.uint64(data, field)?),
+            3 => msg.fencing_token = .Some(r.string(data, field)?),
+            _ => (),
+        }
+    }
+    msg
+}
+
+pub fn encode_append_ack(msg: AppendAck) -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_append_ack(mut w, msg)
+    w.finish()
+}
+
+priv fn write_append_ack(mut w: proto.Writer, msg: AppendAck) {
+    if msg.start is .Some(value) {
+        let at = w.begin_message(1)
+        write_stream_position(mut w, value)
+        w.end_message(1, at)
+    }
+    if msg.end is .Some(value) {
+        let at = w.begin_message(2)
+        write_stream_position(mut w, value)
+        w.end_message(2, at)
+    }
+    if msg.tail is .Some(value) {
+        let at = w.begin_message(3)
+        write_stream_position(mut w, value)
+        w.end_message(3, at)
+    }
+}
+
+pub fn decode_append_ack(data: [u8]) -> AppendAck fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    read_append_ack(move r, data)?
+}
+
+priv fn read_append_ack(move r: proto.Reader, data: [u8]) -> AppendAck fails { proto.Error } {
+    let msg = AppendAck { start: .None, end: .None, tail: .None }
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1 => {
+                let prior = msg.start ?? empty_position()
+                msg.start = .Some(read_stream_position(r.child(data, field)?, data, move prior)?)
+            },
+            2 => {
+                let prior = msg.end ?? empty_position()
+                msg.end = .Some(read_stream_position(r.child(data, field)?, data, move prior)?)
+            },
+            3 => {
+                let prior = msg.tail ?? empty_position()
+                msg.tail = .Some(read_stream_position(r.child(data, field)?, data, move prior)?)
+            },
+            _ => (),
+        }
+    }
+    msg
+}
+
+pub fn encode_sequenced_record(msg: s2.records.SequencedRecord) -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_sequenced_record(mut w, msg)
+    w.finish()
+}
+
+priv fn write_sequenced_record(mut w: proto.Writer, msg: s2.records.SequencedRecord) {
+    w.uint64(1, msg.position.seq_num)
+    w.uint64(2, msg.position.timestamp)
+    for value in msg.headers {
+        let at = w.begin_message(3)
+        write_header(mut w, value)
+        w.end_message(3, at)
+    }
+    w.bytes(4, msg.body)
+}
+
+pub fn decode_sequenced_record(data: [u8]) -> s2.records.SequencedRecord fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    read_sequenced_record(move r, data)?
+}
+
+priv fn read_sequenced_record(move r: proto.Reader, data: [u8]) -> s2.records.SequencedRecord fails { proto.Error } {
+    let msg = s2.records.SequencedRecord { position: empty_position(), headers: [], body: [] }
+    let seq_num: u64 = 0
+    let timestamp: u64 = 0
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1 => seq_num = r.uint64(data, field)?,
+            2 => timestamp = r.uint64(data, field)?,
+            3 => msg.headers.push(read_header(r.child(data, field)?, data)?),
+            4 => msg.body = r.bytes(data, field)?,
+            _ => (),
+        }
+    }
+    msg.position = s2.StreamPosition { seq_num, timestamp }
+    msg
+}
+
+pub fn encode_read_batch(msg: ReadBatch) -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_read_batch(mut w, msg)
+    w.finish()
+}
+
+priv fn write_read_batch(mut w: proto.Writer, msg: ReadBatch) {
+    for value in msg.records {
+        let at = w.begin_message(1)
+        write_sequenced_record(mut w, value)
+        w.end_message(1, at)
+    }
+    if msg.tail is .Some(value) {
+        let at = w.begin_message(2)
+        write_stream_position(mut w, value)
+        w.end_message(2, at)
+    }
+}
+
+pub fn decode_read_batch(data: [u8]) -> ReadBatch fails { proto.Error } {
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    read_read_batch(move r, data)?
+}
+
+priv fn read_read_batch(move r: proto.Reader, data: [u8]) -> ReadBatch fails { proto.Error } {
+    let msg = ReadBatch { records: [], tail: .None }
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1 => msg.records.push(read_sequenced_record(r.child(data, field)?, data)?),
+            2 => {
+                let prior = msg.tail ?? empty_position()
+                msg.tail = .Some(read_stream_position(r.child(data, field)?, data, move prior)?)
+            },
+            _ => (),
+        }
+    }
+    msg
+}
