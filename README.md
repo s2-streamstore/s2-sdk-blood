@@ -64,18 +64,18 @@ or `take_submission(ticket)` to collect a canceled or rejected submission.
 
 ## Tests and conformance
 
-The conformance tests read fixtures from
-[s2-specs](https://github.com/s2-streamstore/s2-specs). Clone it alongside
-this repository and run the checks from the SDK checkout:
+The conformance tests use the pinned
+[s2-specs](https://github.com/s2-streamstore/s2-specs) submodule. From the SDK
+checkout, run:
 
 ```sh
-git clone https://github.com/s2-streamstore/s2-specs.git ../s2-specs
+git submodule update --init
 blood test
 blood check
 blood lint
 ```
 
-If your checkout is elsewhere, set `S2_SPECS_DIR` to its root:
+To test against a different spec checkout, set `S2_SPECS_DIR` to its root:
 
 ```sh
 S2_SPECS_DIR=/path/to/s2-specs BLOOD_NO_VERDICT_CACHE=1 blood test
