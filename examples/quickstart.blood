@@ -17,14 +17,10 @@ priv fn append_and_read(stream: s2.S2Stream)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.LiteralLookup,
+    provide { std.sys.Host, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let .Some(url) = std.sys.Env.var("S2_LITE_URL") else {
-            std.sys.Stdio.eprintln("Set S2_LITE_URL to the local S2 Lite origin")
-            return 1
-        }
         try {
-            let client = s2.S2Client.new("lite-test", s2.endpoints.Endpoints.new(url, url)?)?
+            let client = s2.S2Client.from_env()?
             defer {
                 client.close()
                 s2.S2Client.release(move client)
