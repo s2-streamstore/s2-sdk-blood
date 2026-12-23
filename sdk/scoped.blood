@@ -20,9 +20,20 @@ pub struct ScopedProducer {
     let transport = std.sync.Mutex.new(move wire)
     defer s2.transport.SessionWire.release(std.sync.Mutex.into_inner(move transport))
     let value = scope {
-        let worker = fork { writer.run(transport) }
+        let caller = std.perf.thread_id()
+        let worker = fork {
+            // Pool exhaustion can execute the fork inline before body starts.
+            if std.perf.thread_id() == caller {
+                writer.inner.with { mut p =>
+                    p.fail_session(s2.errors.validation("with_producer", "requires an available worker thread"))
+                }
+            } else {
+                writer.run(transport)
+            }
+        }
         defer std.tasks.Task.join_ok(move worker)
         defer writer.finish()
+        if writer.state().failure is .Some(error) { fail error }
         body(writer)?
     }
     if writer.state().failure is .Some(error) { fail error }
