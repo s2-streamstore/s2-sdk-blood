@@ -14,6 +14,11 @@ priv fn Pages.accept<T>(mut p: Pages<T>, move items: Vec<T>, more: bool, ctx: s2
     // The single-page method already rejects an empty page with has_more.
     if items.is_empty() { return }
     let last = key(items[items.len() - 1])
+    // All four resource keys are non-empty in the wire contract. An empty
+    // continuation would repeatedly request the first page, even if hidden.
+    if more && last.is_empty() {
+        fail s2.transport.protocol(ctx, "list page has an empty continuation key")
+    }
     if p.options.start_after is .Some(prev) {
         if !prev.is_empty() && last <= prev {
             fail s2.transport.protocol(ctx, "list page did not advance past start_after")

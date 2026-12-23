@@ -39,7 +39,7 @@ test "ensure uses PUT for replacement and decodes header and status fallbacks" {
     }
 }
 
-// spec: r1 D2 D5 M2 M3
+// spec: r1 F2, D5, M2
 test "retention age zero reaches the service and an unknown policy fails locally" {
     provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
         let client = s2.S2Client.new("test")?

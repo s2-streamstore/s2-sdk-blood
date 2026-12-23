@@ -57,6 +57,12 @@ test "list rejects nonadvancing UTF-8 keys before yielding any item, then stops"
         let empty = basin.list_all_streams()
         assert (try empty.next()).err() is .Some(.ProtocolError { .. })
         assert empty.next()?.is_none()
+        http.ClientStubCtrl.clear_routes()
+        page("/v1/streams", "${info("a")},${info("", true)}", true)
+        let no_key = basin.list_all_streams()
+        assert (try no_key.next()).err() is .Some(.ProtocolError { .. })
+        assert no_key.next()?.is_none()
+        assert http.ClientStubCtrl.request_count() == 5
     }
 }
 
