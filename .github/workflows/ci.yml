@@ -41,7 +41,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      S2_LITE_URL: http://127.0.0.1:18085
+      S2_ACCOUNT_ENDPOINT: http://localhost:8080
+      S2_BASIN_ENDPOINT: http://localhost:8080
+      S2_ACCESS_TOKEN: ignored
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -59,7 +61,7 @@ jobs:
           server="$RUNNER_TEMP/s2-lite/server"
           log="$RUNNER_TEMP/s2-lite.log"
           chmod +x "$server"
-          "$server" --bind-address 127.0.0.1 --port 18085 --no-dashboard > "$log" 2>&1 &
+          "$server" --bind-address 127.0.0.1 --port 8080 --no-dashboard > "$log" 2>&1 &
           pid=$!
           cleanup() {
             status=$?
@@ -68,7 +70,7 @@ jobs:
             if [ "$status" -ne 0 ]; then cat "$log"; fi
           }
           trap cleanup EXIT
-          curl -fsS --retry 30 --retry-connrefused --retry-delay 1 "$S2_LITE_URL/health"
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 1 "$S2_ACCOUNT_ENDPOINT/health"
           blood test --show-output
           blood run examples.quickstart.main
           blood run examples.streaming.main
@@ -112,4 +114,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" hello-s2.tar.gz --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes --title "$GITHUB_REF_NAME" \
-            --notes 'Extract hello-s2.tar.gz and run `blood pkg fetch` followed by `blood run` with S2_LITE_URL set.'
+            --notes 'Extract hello-s2.tar.gz and run `blood pkg fetch` followed by `blood run` with the environment variables printed by S2 Lite.'
