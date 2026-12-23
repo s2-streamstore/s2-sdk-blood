@@ -227,13 +227,13 @@ priv fn AppendSession.has_sent(s: AppendSession) -> bool {
 pub fn AppendSession.attempt_error(mut s: AppendSession, error: s2.errors.S2Error, now: f64, jitter: f64, retry_after_ms: Option<u64>) {
     if !s.active { return }
     let sent = s.has_sent()
-    let code = if error.server_error() is .Some(server) { server.code ?? "" } else { "" }
-    if code == "server_draining" || code == "hot_server" {
+    let retirement = error.retirement()
+    if retirement.is_some() {
         s.actions.push(.Retire)
         s.fresh = true
     }
-    let planned = s.progress && (code == "server_draining" || (!sent && error.kind() != "ProtocolError" && error.kind() != "TimeoutError"))
-    if planned {
+    let idle_end = !sent && !(error is .ProtocolError { .. } | .TimeoutError { .. })
+    if s.progress && (retirement is .Some(.Draining) || idle_end) {
         s.attempt = 1
     } else {
         let safety = s2.retry.RetrySafety.Append { policy: s.config.retry.append_retry_policy.clone(), in_flight: sent }

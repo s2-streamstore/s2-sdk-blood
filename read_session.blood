@@ -320,14 +320,12 @@ pub fn ReadSession.receive(mut s: ReadSession, request: u64, move batch: s2.prot
 
 pub fn ReadSession.attempt_error(mut s: ReadSession, request: u64, error: s2.errors.S2Error, now: f64, jitter: f64, retry_after_ms: Option<u64>) {
     if request != s.request || s.phase is .Idle { return }
-    let server = error.server_error()
-    let draining = if server is .Some(e) { e.status == 503 && e.code == Option<str>.Some("server_draining") } else { false }
-    let hot = if server is .Some(e) { e.status == 502 && e.code == Option<str>.Some("hot_server") } else { false }
-    if draining || hot {
+    let retirement = error.retirement()
+    if retirement.is_some() {
         s.fresh = true
         s.actions.push(.Retire(request))
     }
-    if draining && s.progress {
+    if retirement is .Some(.Draining) && s.progress {
         s.attempt = 1
         s.next_open = now
     } else if error.is_retryable() && (s.attempt < s.config.retry.max_attempts || s.config.retry_policy is .Unbounded) {

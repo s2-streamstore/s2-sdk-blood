@@ -128,12 +128,23 @@ pub fn code_semantics(code: str) -> Option<CodeSemantics> {
 }
 
 priv fn ServerError.classification(server: ServerError) -> Option<CodeSemantics> {
-    if server.code is .Some(code) {
-        if code_semantics(code) is .Some(found) {
-            if found.status == server.status { return .Some(found) }
-        }
+    let .Some(code) = server.code else { return .None }
+    let .Some(found) = code_semantics(code) else { return .None }
+    if found.status == server.status { .Some(found) } else { .None }
+}
+
+@derive(Copy)
+pub enum Retirement { Draining, HotServer }
+
+/// Only a code paired with its specified HTTP status can retire a connection.
+pub fn S2Error.retirement(error: S2Error) -> Option<Retirement> {
+    let .ServerError(server) = error else { return .None }
+    if server.classification().is_none() { return .None }
+    match server.code {
+        .Some("server_draining") => .Some(.Draining),
+        .Some("hot_server") => .Some(.HotServer),
+        _ => .None,
     }
-    .None
 }
 
 pub fn S2Error.is_retryable(error: S2Error) -> bool {

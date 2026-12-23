@@ -64,6 +64,27 @@ test "producer can collect sibling tickets out of order without affecting flush"
     assert p.take_outcome(later).is_none()
 }
 
+// spec: E4b, T6b. A mismatched status must not authorize a resend after progress.
+test "append rejects server_draining with the wrong HTTP status" {
+    let context = s2.errors.Context { operation: "append" }
+    let session = s2.append_session.AppendSession.new(.{}, context)?
+    let batch = s2.records.AppendBatch.new([record()?], .None, .None)?
+    let _ = session.submit(batch.clone(), 0.0)
+    let pending = session.submit(move batch, 0.0)
+    assert session.next_action(0.0) is .Some(.Open { .. })
+    session.connected(0.0)
+    session.establish(0.0)
+    assert session.next_action(0.0) is .Some(.Send(_))
+    assert session.next_action(0.0) is .Some(.Send(_))
+    session.ack(ack(0, 1), false, 0.1)
+    session.response_end(.Error(.ServerError(.{
+        context, status: 403, code: .Some("server_draining"), message: "forbidden",
+    })), 0.2, 0.0)
+    assert session.take_outcome(pending) is .Some(.Err(.ServerError(error))) && error.status == 403
+    assert session.next_action(0.2) is .Some(.Reset)
+    assert session.next_action(0.2).is_none()
+}
+
 test "append session can collect successful, failed and rejected tickets" {
     let session = s2.append_session.AppendSession.new(s2.append_session.Config {}, s2.errors.Context { operation: "append" })?
     let batch = s2.records.AppendBatch.new([record()?], .None, .None)?
