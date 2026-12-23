@@ -210,8 +210,11 @@ priv fn ReadSession.remaining_wait(s: ReadSession, now: f64) -> Option<u64> {
     .Some(std.num.max(0.0f64, wait.to_f64() - elapsed).ceil().to_u64())
 }
 
+/// Queued transport work can run without requesting more data.
+pub fn ReadSession.has_pending_actions(s: ReadSession) -> bool { !s.actions.is_empty() }
+
 pub fn ReadSession.next_action(mut s: ReadSession, now: f64) -> Option<Action> {
-    if !s.actions.is_empty() { return try s.actions.remove(0) }
+    if s.has_pending_actions() { return try s.actions.remove(0) }
     if !s.state.is_open || s.pull.is_none() { return .None }
     if s.phase is .Idle {
         if now < s.next_open { return .None }
