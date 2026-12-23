@@ -91,13 +91,7 @@ priv fn LiveReadSession.pull(mut live: LiveReadSession, view: s2.read_session.Vi
     }
     loop {
         if live.session.take_item() is .Some(item) {
-            // The last buffered record can close the session without another drive.
-            if !live.session.is_open() {
-                let now = s2.transport.now_seconds()
-                while live.session.next_action(now).is_some() {}
-                live.reading = false
-                live.wire.reset()
-            }
+            if live.session.has_pending_actions() { live.drive(0) }
             if item is .Error(error) { fail error.clone() }
             return move item
         }

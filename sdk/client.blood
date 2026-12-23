@@ -511,6 +511,16 @@ pub fn LiveReadSession.drive(mut live: LiveReadSession, budget_ms: u64 = 20) nee
     }
     let now = s2.transport.now_seconds()
     live.session.advance(now, jitter())
+    live.drive_once(now, budget_ms)
+    // A batch may end the attempt while the caller still has records to consume.
+    while live.session.has_pending_actions() {
+        live.drive_once(now, 0)
+    }
+}
+
+priv fn LiveReadSession.drive_once(mut live: LiveReadSession, now: f64, budget_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
     if live.session.next_action(now) is .Some(action) {
         match action {
             .Open { request, attempt, query, .. } => {
