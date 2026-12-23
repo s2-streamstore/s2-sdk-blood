@@ -5,9 +5,11 @@ namespace s2.dates
 pub fn parse_datetime(text: str) -> std.time.Timestamp fails { s2.errors.S2Error } {
     let bytes: [u8] = text
     if bytes.len > 29 && bytes[19] == 46 {
-        let i: u64 = 29
+        // Walk from the decimal point. With a short fraction the tenth
+        // byte can already be part of a numeric time zone offset.
+        let i: u64 = 20
         while i < bytes.len && bytes[i] >= 48 && bytes[i] <= 57 {
-            if bytes[i] != 48 {
+            if i >= 29 && bytes[i] != 48 {
                 fail s2.errors.validation("parse date-time", "timestamp exceeds nanosecond precision")
             }
             i += 1

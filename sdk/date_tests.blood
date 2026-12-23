@@ -10,7 +10,7 @@ test "management dates normalize offsets and retain nanoseconds across the wire"
         http.ClientStubCtrl.on_get("/v1/basins", 200, r#"{"basins":[{"name":"examples","created_at":"1969-12-31T18:59:59.999999999-05:00","deleted_at":null}],"has_more":false}"#)
         http.ClientStubCtrl.on_get("/v1/streams", 200, r#"{"streams":[{"name":"first","created_at":"1970-01-01T00:00:00Z","deleted_at":"1970-01-01T05:30:00.0000000010+05:30"}],"has_more":false}"#)
         http.ClientStubCtrl.on_get("/v1/access-tokens", 200, r#"{"access_tokens":[{"id":"a","auto_prefix_streams":false,"scope":{},"expires_at":"1970-01-01T00:00:00.000000123Z"}],"has_more":false}"#)
-        http.ClientStubCtrl.on_get("/v1/network-policies/p", 200, r#"{"id":"p","slug":"test","policy":{},"created_at":"1970-01-01T00:00:05.5Z"}"#)
+        http.ClientStubCtrl.on_get("/v1/network-policies/p", 200, r#"{"id":"p","slug":"test","policy":{},"created_at":"1970-01-01T05:45:05.1234+05:45"}"#)
         let all = client.list_basins()?
         assert all.basins[0].created_at.ns == -1 && all.basins[0].deleted_at.is_none()
         let streams = basin.list_streams()?
@@ -18,7 +18,10 @@ test "management dates normalize offsets and retain nanoseconds across the wire"
         assert streams.streams[0].deleted_at is .Some(deleted) && deleted.ns == 1
         let tokens = client.list_access_tokens()?
         assert tokens.access_tokens[0].expires_at is .Some(expiry) && expiry.ns == 123
-        assert client.get_network_policy("p")?.created_at.ns == 5_500_000_000
+        assert client.get_network_policy("p")?.created_at.ns == 5_123_400_000
+        assert s2.dates.parse_datetime("1969-12-31T20:30:00.32195-03:30")?.ns == 321_950_000
+        assert s2.dates.parse_datetime("1970-01-01T05:45:00.1234567890+05:45")?.ns == 123_456_789
+        assert (try s2.dates.parse_datetime("1970-01-01T05:45:00.1234567891+05:45")).is_err()
         for ns in [std.i64.MIN, -1i64, 0i64, 1i64, std.i64.MAX] {
             let timestamp = std.time.Timestamp { ns }
             let request = s2.types.IssueAccessTokenRequest { id: "one", scope: s2.types.AccessTokenScope {}, expires_at: .Some(timestamp) }
