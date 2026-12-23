@@ -339,3 +339,35 @@ test "early reader shutdown preserves the first reason in every view" {
         assert (try parked.next_record()) is .Err(.AbortedError { .. })
     }
 }
+
+// spec: r1 R6d, R8a, R9b, R9d
+test "shutdown discards a staged manual item and preserves the caught-up shortcut" {
+    for abort in [false, true] {
+        for heartbeat in [false, true] {
+            let s = s2.read_session.ReadSession.new(s2.read_session.Query.from_seq_num(0), .{}, .{ operation: "read" })?
+            assert s.start_pull(.{ include_heartbeats: true })
+            assert s.next_action(0.0) is .Some(.Open { request: 1, .. })
+            s.establish(1)
+            assert s.next_action(0.0) is .Some(.Read(1))
+            let batch = s2.proto.ReadBatch { records: [], tail: .Some(.{ seq_num: 2, timestamp: 10 }) }
+            if !heartbeat { batch.records.push(.{ body: [1], headers: [], position: .{ seq_num: 0, timestamp: 10 } }) }
+            assert s.receive(1, move batch, false, 0.0)
+            if heartbeat { assert s.take_item() is .Some(.Batch(_)) }
+            else { assert s.next_seq_num() == .Some(0) && s.last_observed_tail().is_none() }
+            if abort { s.abort() } else { s.close() }
+            let kind = if abort { "AbortedError" } else { "SessionClosedError" }
+            if heartbeat {
+                for view in [s2.read_session.View.Records, s2.read_session.View.Batches] {
+                    assert s.start_pull(s2.read_session.until_caught_up(view))
+                    assert s.take_item() is .Some(.Done)
+                }
+            } else if !abort {
+                assert s.take_item() is .Some(.Error(reason)) && reason.kind() == kind
+            }
+            assert s.start_pull(.{})
+            assert s.take_item() is .Some(.Error(reason)) && reason.kind() == kind
+            assert !s.is_open()
+            if !heartbeat { assert s.next_seq_num() == .Some(0) && s.last_observed_tail().is_none() }
+        }
+    }
+}

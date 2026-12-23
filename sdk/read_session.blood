@@ -105,6 +105,8 @@ pub struct ReadSession {
     priv failure: Option<s2.errors.S2Error> = .None,
     priv pull: Option<Pull> = .None,
     priv item: Option<Item> = .None,
+    // Commit record delivery together with take_item, never at decode time.
+    priv delivery: Option<State> = .None,
     priv request: u64 = 0,
     priv attempt: u64 = 1,
     priv phase: Phase = .Idle,
@@ -149,6 +151,13 @@ priv fn ReadSession.finish(mut s: ReadSession, error: Option<s2.errors.S2Error>)
     s.state.is_open = false
     s.failure = error.clone()
     s.batch = .None
+    // A manual driver can stop between decoding and collecting a pull. Do not
+    // let an undelivered item escape a close or abort. Clean exhaustion still
+    // delivers its final record.
+    if error is .Some(reason) && s.item.is_some() {
+        s.delivery = .None
+        s.item = .Some(.Error(reason.clone()))
+    }
     s.end_attempt()
     s.settle()
 }
@@ -164,6 +173,8 @@ pub fn ReadSession.abort(mut s: ReadSession) {
 pub fn ReadSession.client_closed(mut s: ReadSession) { s.abort() }
 
 pub fn ReadSession.start_pull(mut s: ReadSession, pull: Pull) -> bool {
+    // Re-pulling a terminal error observes the same outcome as collecting it.
+    if s.item is .Some(.Error(_)) && s.failure.is_some() { s.item = .None }
     if s.pull.is_some() || s.item.is_some() { return false }
     s.pull = .Some(pull)
     s.settle()
@@ -179,7 +190,12 @@ pub fn ReadSession.cancel_pull(mut s: ReadSession) -> bool {
 }
 
 pub fn ReadSession.take_item(mut s: ReadSession) -> Option<Item> {
-    s.item.take()
+    let item = s.item.take()
+    if s.delivery.take() is .Some(delivery) {
+        s.state = delivery
+        if s.exhausted && s.batch.is_none() { s.finish(.None) }
+    }
+    move item
 }
 
 priv fn ReadSession.yield_item(mut s: ReadSession, move item: Item) {
@@ -198,8 +214,11 @@ priv fn ReadSession.settle(mut s: ReadSession) {
         let size = batch.records.len()
         let last = if pull.view is .Records { s.delivered } else { size - 1 }
         let next = batch.records[last].position.seq_num + 1
-        s.state.next_seq_num = .Some(next)
-        s.state.is_caught_up = batch.tail is .Some(tail) && next == tail.seq_num
+        let delivery = s.state
+        if batch.tail.is_some() { delivery.last_observed_tail = batch.tail }
+        delivery.next_seq_num = .Some(next)
+        delivery.is_caught_up = batch.tail is .Some(tail) && next == tail.seq_num
+        s.delivery = .Some(delivery)
         if pull.view is .Batches {
             batch.records.drop_front(s.delivered)
             s.yield_item(.Batch(move batch))
@@ -212,7 +231,6 @@ priv fn ReadSession.settle(mut s: ReadSession) {
             }
         }
         s.delivered = 0
-        if s.exhausted { s.finish(.None) }
     }
 }
 
@@ -312,8 +330,8 @@ pub fn ReadSession.receive(mut s: ReadSession, request: u64, move batch: s2.prot
     s.progress = true
     s.attempt = 1
     s.resolved = true
-    if batch.tail.is_some() { s.state.last_observed_tail = batch.tail }
     if batch.tail is .Some(tail) && batch.records.is_empty() {
+        s.state.last_observed_tail = .Some(tail)
         s.state.next_seq_num = .Some(tail.seq_num)
         s.timestamp = .Some(tail.timestamp)
         s.state.is_caught_up = true

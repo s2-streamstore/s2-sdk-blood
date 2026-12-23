@@ -163,8 +163,9 @@ if reader.next_event()? is .Some(event) {
 ```
 
 `reader.close()` discards buffered records and ends the request. Further
-reads on a caller-closed session fail with `SessionClosedError`. Use
-`reader.abort()` to signal `AbortedError` instead. Keep the deferred
+normal reads fail with `SessionClosedError`. Use `reader.abort()` to signal
+`AbortedError` instead. When already caught up, `.UntilCaughtUp` still
+returns `.None` immediately, even after shutdown. Keep the deferred
 `release` in either case.
 
 For integration with an event loop, use
