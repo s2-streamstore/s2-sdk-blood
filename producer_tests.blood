@@ -38,7 +38,44 @@ test "producer seals an expired batch before accepting the next record" {
 priv fn ack(start: u64, end: u64) -> s2.proto.AppendAck {
     let tail = s2.StreamPosition { seq_num: end, timestamp: 7 }
     s2.proto.AppendAck { start: .Some(s2.StreamPosition { seq_num: start, timestamp: 7 }),
-        end: .Some(tail.clone()), tail: .Some(tail) }
+        end: .Some(tail), tail: .Some(tail) }
+}
+
+// spec: A4a, T6b. A collected cancellation leaves a gap in the ticket sequence.
+test "append retry skips collected tickets and preserves FIFO and flush boundaries" {
+    let context = s2.errors.Context { operation: "append" }
+    let session = s2.append_session.AppendSession.new(.{ max_unacked_batches: 1 }, context)?
+    let batch = s2.records.AppendBatch.new([record()?], .None, .None)?
+    let first = session.submit(batch.clone(), 0.0)
+    let cut = session.flush()
+    let canceled = session.submit(batch.clone(), 0.0)
+    let last = session.submit(move batch, 0.0)
+    assert session.cancel_submit(canceled, 0.0)
+    assert session.take_submission(canceled) is .Canceled
+    assert session.submission(last) is .Waiting
+    assert session.next_action(0.0) is .Some(.Open { .. })
+    session.establish(0.0)
+    assert session.next_action(0.0) is .Some(.Send(_))
+    assert session.next_action(0.0).is_none()
+    session.ack(ack(0, 1), false, 0.1)
+    assert session.take_outcome(first) is .Some(.Ok(_))
+    assert session.flushed(cut) is .Some(.Ok(()))
+    assert session.submission(last) is .Accepted
+    let final_cut = session.flush()
+    assert session.next_action(0.1) is .Some(.Send(_))
+    session.response_end(.Error(.ServerError(.{
+        context, status: 503, code: .Some("server_draining"), message: "draining",
+    })), 0.2, 0.0)
+    assert session.next_action(0.2) is .Some(.Retire)
+    assert session.next_action(0.2) is .Some(.Reset)
+    assert session.next_action(0.2) is .Some(.Open { attempt: 1, new_connection: true })
+    session.establish(0.2)
+    assert session.next_action(0.2) is .Some(.Send(_))
+    assert session.next_action(0.2).is_none()
+    assert session.flushed(final_cut).is_none()
+    session.ack(ack(1, 2), false, 0.3)
+    assert session.take_outcome(last) is .Some(.Ok(_))
+    assert session.flushed(final_cut) is .Some(.Ok(()))
 }
 
 test "producer can collect sibling tickets out of order without affecting flush" {
@@ -62,6 +99,27 @@ test "producer can collect sibling tickets out of order without affecting flush"
     p.abort()
     assert p.take_outcome(later) is .Some(.Err(.SessionClosedError { .. }))
     assert p.take_outcome(later).is_none()
+}
+
+// spec: E4b, T6b. A mismatched status must not authorize a resend after progress.
+test "append rejects server_draining with the wrong HTTP status" {
+    let context = s2.errors.Context { operation: "append" }
+    let session = s2.append_session.AppendSession.new(.{}, context)?
+    let batch = s2.records.AppendBatch.new([record()?], .None, .None)?
+    let _ = session.submit(batch.clone(), 0.0)
+    let pending = session.submit(move batch, 0.0)
+    assert session.next_action(0.0) is .Some(.Open { .. })
+    session.connected(0.0)
+    session.establish(0.0)
+    assert session.next_action(0.0) is .Some(.Send(_))
+    assert session.next_action(0.0) is .Some(.Send(_))
+    session.ack(ack(0, 1), false, 0.1)
+    session.response_end(.Error(.ServerError(.{
+        context, status: 403, code: .Some("server_draining"), message: "forbidden",
+    })), 0.2, 0.0)
+    assert session.take_outcome(pending) is .Some(.Err(.ServerError(error))) && error.status == 403
+    assert session.next_action(0.2) is .Some(.Reset)
+    assert session.next_action(0.2).is_none()
 }
 
 test "append session can collect successful, failed and rejected tickets" {

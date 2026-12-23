@@ -128,7 +128,7 @@ pub fn SessionWire.open(mut w: SessionWire, method: http.Method, query: Option<s
 }
 
 pub fn SessionWire.send(mut w: SessionWire, batch: s2.records.AppendBatch) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { s2.errors.S2Error } {
-    let payload = s2.proto.encode_append_input(s2.proto.AppendInput.from_batch(batch))
+    let payload = s2.proto.encode_append_batch(batch)
     let frame = s2.s2s.encode(payload, w.config.settings().compression, false)?
     w.send_bytes(frame, false)?
 }
@@ -155,8 +155,8 @@ priv fn SessionWire.decode_pending(mut w: SessionWire) -> SessionEvent {
             w.pending.clear()
             w.offset = 0
         }
-        if message is .Some(msg) { return .Message(msg.clone()) }
-        if w.decoder.ending() is .Some(end) { return .End(end.clone()) }
+        if message is .Some(msg) { return .Message(move msg) }
+        if w.decoder.ending() is .Some(end) { return .End(move end) }
         if w.eof { return .End(w.decoder.finish()) }
     } else if w.eof && w.status != 0 {
         let response = http.ClientResponse { status: w.status, headers: w.headers.clone(), body: w.pending.clone() }

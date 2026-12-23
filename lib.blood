@@ -1,6 +1,6 @@
 namespace s2
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct StreamPosition {
     pub seq_num: u64,
     pub timestamp: u64,

@@ -17,13 +17,16 @@ pub fn timeout(seconds: f64, setting: str) fails { s2.errors.S2Error } {
     if seconds == 0.0 { fail s2.errors.validation("configure client", "$setting must be positive") }
 }
 
+@derive(Copy)
 pub struct ReadStart {
     pub position: ReadPosition = .TailOffset(0),
     pub clamp: Option<bool> = .None,
 }
 
+@derive(Copy)
 pub enum ReadPosition { SeqNum(u64), TailOffset(u64), Timestamp(u64) }
 
+@derive(Copy)
 pub struct ReadStop {
     pub count: Option<u64> = .None,
     pub bytes: Option<u64> = .None,
@@ -39,6 +42,7 @@ pub fn ReadStop.validate(stop: ReadStop) fails { s2.errors.S2Error } {
     }
 }
 
+@derive(Copy)
 pub struct StreamAges {
     pub retention_age: Option<u64> = .None,
     pub delete_on_empty_min_age: Option<u64> = .None,

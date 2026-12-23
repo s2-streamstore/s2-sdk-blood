@@ -198,7 +198,7 @@ test "read_state.json" {
 
 test "read options omit tail zero and reject invalid stops" {
     let start = s2.numbers.ReadStart {}
-    let empty = s2.read_session.Query { start: start.clone(), stop: s2.numbers.ReadStop {} }
+    let empty = s2.read_session.Query { start, stop: s2.numbers.ReadStop {} }
     let target = "/read"
     empty.append_to(mut target)
     assert target == "/read"
@@ -209,7 +209,7 @@ test "read options omit tail zero and reject invalid stops" {
     bounded.append_to(mut target)
     assert target == "/read?timestamp=18446744073709551615&clamp=false&count=1&bytes=8&until=10&wait=0"
     for stop in [s2.numbers.ReadStop { count: .Some(0) }, s2.numbers.ReadStop { bytes: .Some(0) }, s2.numbers.ReadStop { wait: .Some(s2.numbers.MAX_WAIT_SECONDS + 1) }] {
-        let query = s2.read_session.Query { start: start.clone(), stop: stop.clone() }
+        let query = s2.read_session.Query { start, stop }
         assert (try query.validate()).is_err()
     }
 }

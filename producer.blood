@@ -101,7 +101,7 @@ pub fn Producer.take_outcome(mut p: Producer, id: u64) -> Option<Result<RecordAc
 
 priv fn Producer.emit(mut p: Producer, now: f64) fails { s2.errors.S2Error } {
     let .Some(batch) = p.accumulator.take()? else { return }
-    let id = p.session.submit(batch.clone(), now)
+    let id = p.session.submit(move batch, now)
     p.batch_remaining.insert(id, p.lingering.len())
     for i in 0..p.lingering.len() {
         let record = p.lingering[i]
@@ -137,9 +137,10 @@ priv fn Producer.pump(mut p: Producer, now: f64) {
         let id = p.waiting
         let .Some(entry) = p.entries.get_view(id) else { p.waiting += 1; continue }
         let .Some(record) = entry.record else { p.waiting += 1; continue }
-        let r = record.clone()
-        if r.metered_bytes() > p.capacity - p.state().unacked_bytes || p.session.state().unacked_batches == p.batch_capacity { break }
-        match (try p.accept(id, r, now)) {
+        let state = p.state()
+        if state.unacked_batches == p.batch_capacity || record.metered_bytes() > p.capacity - state.unacked_bytes { break }
+        let pending = record.clone()
+        match (try p.accept(id, pending, now)) {
             .Ok(true) => (),
             .Ok(false) => break,
             .Err(error) => {
@@ -218,9 +219,7 @@ pub fn Producer.response_end(mut p: Producer, ending: s2.s2s.End, now: f64, jitt
 pub fn Producer.advance(mut p: Producer, now: f64, jitter: f64) fails { s2.errors.S2Error } {
     p.session.advance(now, jitter)
     if p.session.closed().is_some() { p.clear_pending(); return }
-    if p.session.closed().is_none() && p.deadline is .Some(deadline) {
-        if now >= deadline { p.emit(now)? }
-    }
+    if p.deadline is .Some(deadline) && now >= deadline { p.emit(now)? }
 }
 
 pub fn Producer.wake_at(p: Producer) -> Option<f64> {
