@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
 
 permissions:
@@ -71,3 +72,44 @@ jobs:
           blood test --show-output
           blood run examples.quickstart.main
           blood run examples.streaming.main
+
+          # Exercise the SDK as a fetched dependency, outside the workspace.
+          version=$(awk -F'"' '/^    version:/ {print $2}' sdk/package.blood)
+          grep -Fq "tag: \"v$version\"" starter/package.blood
+          mkdir "$RUNNER_TEMP/hello-s2"
+          cp starter/package.blood examples/quickstart.blood "$RUNNER_TEMP/hello-s2/"
+          cd "$RUNNER_TEMP/hello-s2"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          else
+            sed -i -e "s|https://github.com/s2-streamstore/s2-sdk-blood.git|file://$GITHUB_WORKSPACE|" \
+                   -e "s/tag: \"v$version\"/rev: \"$GITHUB_SHA\"/" package.blood
+          fi
+          blood pkg lock
+          blood check
+          blood run
+          tar -czf ../hello-s2.tar.gz package.blood package.lock quickstart.blood
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.ref_type == 'tag'
+        with:
+          name: hello-s2
+          path: ${{ runner.temp }}/hello-s2.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [checks, s2-lite]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: hello-s2
+      - name: Publish the tested starter and release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" hello-s2.tar.gz --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "$GITHUB_REF_NAME" \
+            --notes 'Extract hello-s2.tar.gz and run `blood pkg fetch` followed by `blood run` with S2_LITE_URL set.'

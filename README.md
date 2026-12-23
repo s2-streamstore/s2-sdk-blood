@@ -7,10 +7,37 @@ and metrics. The package also provides `AppendSession`, `Producer`,
 `ReadSession`, `Batcher`, and `BatchAccumulator`, with live `s2s` streaming over
 HTTP/2 and codecs for the `s2.v1` protobuf messages.
 
-## Quick start
+## Quick start with S2 Lite
 
-For runnable examples that provision and clean up their own resources, see
-[Run the examples against S2 Lite](#run-the-examples-against-s2-lite).
+Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+and [start S2 Lite](#run-the-examples-against-s2-lite). From a new directory,
+download the starter from the [latest release](https://github.com/s2-streamstore/s2-sdk-blood/releases/latest).
+
+```sh
+curl -fsSLO https://github.com/s2-streamstore/s2-sdk-blood/releases/latest/download/hello-s2.tar.gz
+tar -xzf hello-s2.tar.gz
+blood pkg fetch
+S2_LITE_URL=http://127.0.0.1:18081 blood run
+```
+
+Expect `Read hello at sequence number 0`. The app creates and deletes its own
+basin and stream. Edit `quickstart.blood` and run it again. To try the SDK from
+a checkout, [run the examples directly](#run-the-examples-against-s2-lite).
+
+## Add S2 to an existing app
+
+Copy the `s2` and `http` dependencies and the three grants from the
+[starter manifest](starter/package.blood) into your `package.blood`.
+In a workspace, put the grants in `workspace.blood`. Keep one copy of each
+dependency and grant. Choose a [published tag](https://github.com/s2-streamstore/s2-sdk-blood/releases)
+and keep `path: "sdk"`. Blood requires the app to grant capabilities to
+transitive dependencies. The app also uses `http` directly to configure its transport.
+
+Run `blood pkg lock` and `blood check`, then commit `package.lock`. On a fresh
+checkout, run `blood pkg fetch`. To upgrade, change the tag and run
+`blood pkg lock` again.
+
+## Connect to S2
 
 Set `S2_ACCESS_TOKEN` in the environment. For a custom service, set both
 `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT`; otherwise the SDK uses the
@@ -19,7 +46,9 @@ resources. The example appends one record, reads from its sequence number,
 then reads the same record through an HTTP/2 session.
 
 ```blood
-fn main() fails { s2.errors.S2Error } {
+namespace examples.quickstart
+
+pub fn main() fails { s2.errors.S2Error } {
     provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let client = s2.S2Client.from_env()?
         defer {
@@ -121,6 +150,17 @@ temporary basin and stream. Neither needs an S2 access token.
 The live test creates and deletes a temporary basin and stream. It covers
 management, unary appends and reads, and HTTP/2 append, producer, and read
 sessions. Without `S2_LITE_URL`, it does not open a connection.
+
+## Cutting a release
+
+Update the version in `sdk/package.blood` and the matching `vX.Y.Z` tag in
+`starter/package.blood` together. Once the change passes CI and lands on
+`main`, tag the tested commit and push the tag (for example,
+`git tag v0.1.0 <commit>` and `git push origin v0.1.0`).
+
+CI checks that the tag matches the package version and runs the starter
+against S2 Lite using the public Git tag. After the checks pass, GitHub
+publishes the release with generated notes and the tested starter archive.
 
 ## Known limitations
 

@@ -1,0 +1,22 @@
+Package {
+    name: "examples"
+    entry: "examples.quickstart.main"
+    toolchain: "0.0.19"
+    deps: [
+        Dep {
+            name: "s2"
+            source: .Git {
+                url: "https://github.com/s2-streamstore/s2-sdk-blood.git"
+                tag: "v0.1.0"
+                path: "sdk"
+            }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
