@@ -19,3 +19,18 @@ test "producer flush covers accepted records discarded by abort" {
     assert p.flushed(before) is .Some(.Ok(()))
     assert p.flushed(after) is .Some(.Err(.AbortedError { .. }))
 }
+
+test "producer seals an expired batch before accepting the next record" {
+    let p = producer()?
+    let _ = p.submit(record()?, 0.0)
+    let _ = p.submit(record()?, 0.5)
+    let _ = p.submit(record()?, 1.0)
+    assert p.next_action(1.0) is .Some(.Open { .. })
+    p.connected(1.0)
+    p.establish(1.0)
+    let action = p.next_action(1.0)
+    assert action is .Some(.Send(batch)) && batch.records().len == 2
+    let _ = p.flush(1.0)?
+    let later = p.next_action(1.0)
+    assert later is .Some(.Send(batch)) && batch.records().len == 1
+}

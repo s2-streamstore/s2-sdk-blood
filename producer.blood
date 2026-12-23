@@ -90,6 +90,10 @@ priv fn Producer.accept(mut p: Producer, id: u64, record: s2.records.AppendRecor
     if p.next_seq is .Some(seq) {
         if seq == std.u64.MAX { fail s2.errors.validation("submit record", "match_seq_num plus record count overflows") }
     }
+    if p.deadline is .Some(deadline) && now >= deadline {
+        p.emit(now)?
+        if p.session.state().unacked_batches == p.batch_capacity { return false }
+    }
     if p.accumulator.push(record)? is .Full {
         p.emit(now)?
         if p.session.state().unacked_batches == p.batch_capacity { return false }
