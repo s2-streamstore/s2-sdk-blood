@@ -23,41 +23,61 @@ priv fn check_record(value: s2.records.SequencedRecord, seq: u64, body: str, nam
         std.bytes.eq(value.headers[0].value, header), "record headers differ")?
 }
 
+// spec: r1 A4c, A6, A7, A8a, A9
 priv fn append_live(stream: s2.S2Stream)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
     let live = stream.append_session()?
     defer s2.LiveAppendSession.release(move live)
-    let first = live.session.submit(batch("append-a", 2)?, s2.transport.now_seconds())
-    let second = live.session.submit(batch("append-b", 3)?, s2.transport.now_seconds())
-    live.session.close()
-    let deadline = std.sys.Clock.now() + 8_000_000_000
-    while std.sys.Clock.now() < deadline && live.session.closed().is_none() { live.drive() }
-    let .Some(result) = live.session.closed() else { fail s2.errors.validation("s2-lite integration", "append session timed out") }
-    if result is .Err(error) { fail error.clone() }
-    let .Some(.Ok(a)) = live.session.take_outcome(first) else { fail s2.errors.validation("s2-lite integration", "missing first append ack") }
-    let .Some(.Ok(b)) = live.session.take_outcome(second) else { fail s2.errors.validation("s2-lite integration", "missing second append ack") }
+    let first = live.submit(batch("append-a", 2)?)?
+    let waiting = live.state()
+    require(waiting.status is .Open && waiting.unacked_batches == 1 && waiting.unacked_bytes > 0, "pending batch state")?
+    live.flush()?
+    require(live.state().acked_batches == 1 && live.state().unacked_bytes == 0, "append flush")?
+    let second = live.submit(batch("append-b", 3)?)?
+    live.close()?
+    live.abort()
+    live.close()?
+    live.flush()?
+    let done = live.state()
+    require(done.status is .Closed && done.failure.is_none() && done.acked_records == 2 && done.unacked_records == 0, "append close")?
+    require(done.last_ack is .Some(last) && last.end is .Some(next) && next.seq_num == 4, "last ack before close returns")?
+    require((try live.submit(batch("late", 4)?)) is .Err(.SessionClosedError { .. }), "append after close")?
+    let a = live.wait(first)?
+    let b = live.wait(second)?
     require(a.start is .Some(start) && start.seq_num == 2, "first append ack")?
     require(b.end is .Some(end) && end.seq_num == 4, "second append ack")?
 }
 
+// spec: r1 A4c, A5a, A6, A7, A8a, A8b, A9
 priv fn produce_live(stream: s2.S2Stream)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
     let live = stream.producer(s2.records.BatchingConfig { match_seq_num: .Some(4), fencing_token: .Some("lite-fence"), linger: 1.0 })?
     defer s2.LiveProducer.release(move live)
-    let now = s2.transport.now_seconds()
-    let first = live.producer.submit(record("produce-a")?, now)
-    let second = live.producer.submit(record("produce-b")?, now)
-    let cut = live.producer.flush(now)?
-    let deadline = std.sys.Clock.now() + 8_000_000_000
-    while std.sys.Clock.now() < deadline && live.producer.flushed(cut).is_none() { live.drive()? }
-    let .Some(result) = live.producer.flushed(cut) else { fail s2.errors.validation("s2-lite integration", "producer flush timed out") }
-    if result is .Err(error) { fail error.clone() }
-    require(live.producer.take_outcome(first) is .Some(.Ok(a)) && a.seq_num == 4, "first producer ack")?
-    require(live.producer.take_outcome(second) is .Some(.Ok(b)) && b.seq_num == 5, "second producer ack")?
+    let first = live.submit(record("produce-a")?)?
+    let second = live.submit(record("produce-b")?)?
+    let pending = live.state()
+    require(pending.unacked_records == 2 && pending.unacked_batches == 0 && pending.unacked_bytes > 0, "lingering producer state")?
+    live.close()?
+    live.abort()
+    live.close()?
+    live.flush()?
+    let done = live.state()
+    require(done.status is .Closed && done.acked_batches == 1 && done.acked_records == 2 && done.unacked_bytes == 0, "producer drain")?
+    require(live.wait(first)?.seq_num == 4 && live.wait(second)?.seq_num == 5, "tickets after close")?
+    require((try live.submit(record("late")?)) is .Err(.SessionClosedError { .. }), "submit after close")?
+    let stale = stream.producer(.{ match_seq_num: .Some(4), fencing_token: .Some("lite-fence"), linger: 10.0 })?
+    defer s2.LiveProducer.release(move stale)
+    let ticket = stale.submit(record("wrong position")?)?
+    require((try stale.close()) is .Err(.SeqNumMismatchError { assignable_seq_num: 6, .. }), "close reports original rejection")?
+    stale.abort()
+    require((try stale.close()) is .Err(.SeqNumMismatchError { assignable_seq_num: 6, .. }), "close after failure")?
+    require((try stale.flush()) is .Err(.SeqNumMismatchError { assignable_seq_num: 6, .. }), "flush after failure")?
+    require((try stale.wait(ticket)) is .Err(.SeqNumMismatchError { assignable_seq_num: 6, .. }), "rejected ticket")?
+    require(stale.state().status is .Failed && stale.state().unacked_records == 0, "failed producer state")?
 }
 
 priv fn read_live(stream: s2.S2Stream)

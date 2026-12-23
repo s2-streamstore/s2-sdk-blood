@@ -190,9 +190,24 @@ and wait for all records accepted so far. Leaving the scope drains accepted
 writes, including when the callback fails. The callback error takes precedence
 over a drain error. Cancellation and client shutdown abort pending work.
 
-For manual control, `stream.producer()` and `stream.append_session()` make
-progress during calls to `drive()`, `wait()`, or `flush()`. Release these
-handles explicitly.
+For manual control, use `stream.producer()` for records or
+`stream.append_session()` for prepared batches. They make progress during
+`drive()`, `wait()`, `flush()`, `close()`, and submissions waiting for space.
+Inspect `state()` for pending bytes, acknowledgments, and the terminal error.
+
+```blood
+let writer = stream.producer()?
+defer s2.LiveProducer.release(move writer)
+let ticket = writer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
+writer.close()?
+let ack = writer.wait(ticket)?
+```
+
+`flush()` waits for accepted work and leaves the writer open. `close()`
+stops accepting writes and drains the queue. Repeated closes preserve the
+first result. `abort()` ends the request immediately. An in-flight write
+may have reached S2. Always release the handle, even after close or abort.
+Releasing alone discards pending work.
 
 Start at a sequence number with `Query.from_seq_num(n)`, a timestamp in
 milliseconds with `Query.from_timestamp(ms)`, or the current tail with

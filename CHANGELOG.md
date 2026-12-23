@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Drain manually driven producers and append sessions with `close()`, interrupt them with `abort()`, and inspect `state()` directly. Both writers support `flush()`.
 - Send the package version in the User-Agent on both unary and streaming requests. Read it from `s2.VERSION`.
 - **Upgrade from 0.2.0** — Management fields `created_at`, `deleted_at`, and `expires_at` now use `std.time.Timestamp`. Parse strings with `s2.dates.parse_datetime(text)?` and format with `std.time.format_rfc3339(t)`. Convert metrics query seconds with `s2.dates.from_metrics_seconds(n)`. Read gauge and accumulation samples as `MetricPoint` values with `timestamp` and `value`. Record metrics also expose a native timestamp. Stream record timestamps remain integer milliseconds.
 - Reject malformed and out-of-range server dates and metric points. Allow callers to omit account metrics token filters on Blood 0.0.19.

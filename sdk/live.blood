@@ -1,5 +1,19 @@
 namespace s2
 
+priv fn settled(result: Result<(), s2.errors.S2Error>) fails { s2.errors.S2Error } {
+    if result is .Err(error) { fail error.clone() }
+}
+
+priv fn LiveProducer.observe_client(mut live: LiveProducer) {
+    if live.wire.client_is_closed() { live.producer.client_closed() }
+}
+
+/// Snapshot acknowledgment and capacity counters, including lingering records, without I/O.
+pub fn LiveProducer.state(mut live: LiveProducer) -> s2.append_session.State {
+    live.observe_client()
+    live.producer.state()
+}
+
 /// Wait for capacity and return a ticket. Release each settled result with forget.
 pub fn LiveProducer.submit(mut live: LiveProducer, move record: s2.records.AppendRecord) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -17,14 +31,34 @@ pub fn LiveProducer.flush(mut live: LiveProducer)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
+    live.observe_client()
+    defer { if live.producer.closed().is_some() { live.wire.reset() } }
     let cut = live.producer.flush(s2.transport.now_seconds())?
     loop {
-        if live.producer.flushed(cut) is .Some(result) {
-            if result is .Err(error) { fail error.clone() }
-            return
-        }
+        if live.producer.flushed(cut) is .Some(result) { return settled(result)? }
         live.drive()?
     }
+}
+
+/// Stop accepting records, send any partial batch, and drain accepted work.
+/// Repeated calls return the original close result. Tickets remain available.
+pub fn LiveProducer.close(mut live: LiveProducer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    defer live.wire.reset()
+    live.observe_client()
+    live.producer.close(s2.transport.now_seconds()) catch { error => live.producer.fail_session(error) }
+    loop {
+        if live.producer.closed() is .Some(result) { return settled(result)? }
+        live.drive() catch { error => live.producer.fail_session(error) }
+    }
+}
+
+/// End the request immediately. A record already sent may have been appended.
+pub fn LiveProducer.abort(mut live: LiveProducer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    live.producer.abort()
+    live.wire.reset()
 }
 
 priv fn collect<T>(move outcome: Option<Result<T, s2.errors.S2Error>>) -> Option<T>
@@ -41,7 +75,7 @@ priv fn collect<T>(move outcome: Option<Result<T, s2.errors.S2Error>>) -> Option
 pub fn LiveProducer.try_wait(mut live: LiveProducer, ticket: u64) -> Option<s2.producer.RecordAck>
     fails { s2.errors.S2Error }
 {
-    if live.wire.client_is_closed() { live.producer.client_closed() }
+    live.observe_client()
     require_accepted(live.producer.submission(ticket))?
     collect(live.producer.outcome(ticket))?
 }
@@ -56,11 +90,21 @@ pub fn LiveProducer.wait(mut live: LiveProducer, ticket: u64) -> s2.producer.Rec
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    defer { if live.wire.client_is_closed() { live.wire.reset() } }
+    defer { if live.producer.closed().is_some() || live.wire.client_is_closed() { live.wire.reset() } }
     loop {
         if live.try_wait(ticket)? is .Some(ack) { return move ack }
         live.drive()?
     }
+}
+
+priv fn LiveAppendSession.observe_client(mut live: LiveAppendSession) {
+    if live.wire.client_is_closed() { live.session.client_closed() }
+}
+
+/// Snapshot acknowledgment and capacity counters without I/O.
+pub fn LiveAppendSession.state(mut live: LiveAppendSession) -> s2.append_session.State {
+    live.observe_client()
+    live.session.state()
 }
 
 /// Wait for capacity to accept a batch. Multiple tickets can be in flight together.
@@ -75,11 +119,45 @@ pub fn LiveAppendSession.submit(mut live: LiveAppendSession, move batch: s2.reco
     ticket
 }
 
+/// Wait for all batches accepted so far. Tickets remain available.
+pub fn LiveAppendSession.flush(mut live: LiveAppendSession)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    live.observe_client()
+    defer { if live.session.closed().is_some() { live.wire.reset() } }
+    let cut = live.session.flush()
+    loop {
+        if live.session.flushed(cut) is .Some(result) { return settled(result)? }
+        live.drive()
+    }
+}
+
+/// Stop accepting batches and drain accepted work. Later closes return the same result.
+pub fn LiveAppendSession.close(mut live: LiveAppendSession)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    defer live.wire.reset()
+    live.observe_client()
+    live.session.close()
+    loop {
+        if live.session.closed() is .Some(result) { return settled(result)? }
+        live.drive()
+    }
+}
+
+/// End the request immediately. A batch already sent may have been appended.
+pub fn LiveAppendSession.abort(mut live: LiveAppendSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    live.session.abort()
+    live.wire.reset()
+}
+
 /// Inspect a ticket without driving I/O. None means the ticket is still pending.
 pub fn LiveAppendSession.try_wait(mut live: LiveAppendSession, ticket: u64) -> Option<s2.proto.AppendAck>
     fails { s2.errors.S2Error }
 {
-    if live.wire.client_is_closed() { live.session.client_closed() }
+    live.observe_client()
     require_accepted(live.session.submission(ticket))?
     collect(live.session.outcome(ticket))?
 }
@@ -94,7 +172,7 @@ pub fn LiveAppendSession.wait(mut live: LiveAppendSession, ticket: u64) -> s2.pr
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    defer { if live.wire.client_is_closed() { live.wire.reset() } }
+    defer { if live.session.closed().is_some() || live.wire.client_is_closed() { live.wire.reset() } }
     loop {
         if live.try_wait(ticket)? is .Some(ack) { return move ack }
         live.drive()
