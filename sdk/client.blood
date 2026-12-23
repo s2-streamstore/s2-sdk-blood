@@ -102,11 +102,11 @@ priv fn param(mut path: str, key: str, value: str) {
     path = out
 }
 
-priv fn metrics_path(base: str, set: str, options: s2.types.MetricsOptions) -> str {
+priv fn metrics_path(base: str, set: str, options: s2.types.MetricsOptions) -> str fails { s2.errors.S2Error } {
     let path = base.clone()
     param(mut path, "set", set)
-    if options.start is .Some(n) { param(mut path, "start", "$n") }
-    if options.end is .Some(n) { param(mut path, "end", "$n") }
+    if options.start is .Some(t) { param(mut path, "start", "${s2.dates.metrics_seconds(t)?}") }
+    if options.end is .Some(t) { param(mut path, "end", "${s2.dates.metrics_seconds(t)?}") }
     if options.interval is .Some(v) {
         let name = match v { .Minute => "minute", .Hour => "hour", .Day => "day", .Unknown(raw) => raw.clone() }
         param(mut path, "interval", name)
@@ -289,21 +289,25 @@ pub fn S2Client.set_default_location(c: S2Client, name: str) -> s2.types.Locatio
     c.call_json<s2.types.LocationInfo>(c.route(), .Put, "/locations/default", context("set_default_location", false), .Some(std.json.encode(name)))?
 }
 
-pub fn S2Client.account_metrics(c: S2Client, set: s2.types.AccountMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}, token_ids: [str] = []) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
-    let path = metrics_path("/metrics", set.wire(), options)
+// A named array can supply the default view on Blood 0.0.19. A literal []
+// at a [str] parameter fails to compile when the caller omits the argument.
+priv const NO_TOKEN_IDS: [str; 0] = []
+
+pub fn S2Client.account_metrics(c: S2Client, set: s2.types.AccountMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}, token_ids: [str] = NO_TOKEN_IDS) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let path = metrics_path("/metrics", set.wire(), options)?
     for id in token_ids { param(mut path, "token_id", id) }
     c.call_json<s2.types.MetricSetResponse>(c.route(), .Get, path, context("account_metrics", true))?
 }
 
 pub fn S2Client.basin_metrics(c: S2Client, basin: str, set: s2.types.BasinMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let _ = s2.names.BasinName.new(basin)?
-    let path = metrics_path("/metrics/$basin", set.wire(), options)
+    let path = metrics_path("/metrics/$basin", set.wire(), options)?
     c.call_json<s2.types.MetricSetResponse>(c.route(), .Get, path, context("basin_metrics", true))?
 }
 
 pub fn S2Client.stream_metrics(c: S2Client, basin: str, stream: str, set: s2.types.StreamMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let _ = s2.names.BasinName.new(basin)?
-    let path = metrics_path("/metrics/$basin/${segment(stream)}", set.wire(), options)
+    let path = metrics_path("/metrics/$basin/${segment(stream)}", set.wire(), options)?
     c.call_json<s2.types.MetricSetResponse>(c.route(), .Get, path, context("stream_metrics", true))?
 }
 

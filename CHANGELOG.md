@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Send the package version in the User-Agent on both unary and streaming requests. Read it from `s2.VERSION`.
+- **Upgrade from 0.2.0** — Management fields `created_at`, `deleted_at`, and `expires_at` now use `std.time.Timestamp`. Parse strings with `s2.dates.parse_datetime(text)?` and format with `std.time.format_rfc3339(t)`. Convert metrics query seconds with `s2.dates.from_metrics_seconds(n)`. Read gauge and accumulation samples as `MetricPoint` values with `timestamp` and `value`. Record metrics also expose a native timestamp. Stream record timestamps remain integer milliseconds.
+- Reject malformed and out-of-range server dates and metric points. Allow callers to omit account metrics token filters on Blood 0.0.19.
 - Take one read step with `poll_event()` or `poll_batch_event()`. Inspect producer or append tickets with `try_wait()` without waiting for network I/O.
 - **Upgrade from 0.2.0** — `wait(ticket)` now retains the result for repeated waits. Call `forget(ticket)` once finished with a settled ticket to bound memory in long-lived sessions.
 - Use the attempt timeout for HTTP/2 writes even on short polls. Discard queued request data when resetting a session.

@@ -1,0 +1,91 @@
+namespace s2.date_tests
+
+// spec: r1 D4
+test "management dates normalize offsets and retain nanoseconds across the wire" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), s2.retry.ClientSettings {})?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        http.ClientStubCtrl.on_get("/v1/basins", 200, r#"{"basins":[{"name":"examples","created_at":"1969-12-31T18:59:59.999999999-05:00","deleted_at":null}],"has_more":false}"#)
+        http.ClientStubCtrl.on_get("/v1/streams", 200, r#"{"streams":[{"name":"first","created_at":"1970-01-01T00:00:00Z","deleted_at":"1970-01-01T05:30:00.0000000010+05:30"}],"has_more":false}"#)
+        http.ClientStubCtrl.on_get("/v1/access-tokens", 200, r#"{"access_tokens":[{"id":"a","auto_prefix_streams":false,"scope":{},"expires_at":"1970-01-01T00:00:00.000000123Z"}],"has_more":false}"#)
+        http.ClientStubCtrl.on_get("/v1/network-policies/p", 200, r#"{"id":"p","slug":"test","policy":{},"created_at":"1970-01-01T00:00:05.5Z"}"#)
+        let all = client.list_basins()?
+        assert all.basins[0].created_at.ns == -1 && all.basins[0].deleted_at.is_none()
+        let streams = basin.list_streams()?
+        assert streams.streams[0].created_at.ns == 0
+        assert streams.streams[0].deleted_at is .Some(deleted) && deleted.ns == 1
+        let tokens = client.list_access_tokens()?
+        assert tokens.access_tokens[0].expires_at is .Some(expiry) && expiry.ns == 123
+        assert client.get_network_policy("p")?.created_at.ns == 5_500_000_000
+        for ns in [std.i64.MIN, -1i64, 0i64, 1i64, std.i64.MAX] {
+            let timestamp = std.time.Timestamp { ns }
+            let request = s2.types.IssueAccessTokenRequest { id: "one", scope: s2.types.AccessTokenScope {}, expires_at: .Some(timestamp) }
+            let json = std.json.encode(request)
+            assert std.json.decode<s2.types.IssueAccessTokenRequest>(json)?.expires_at == .Some(timestamp)
+        }
+    }
+}
+
+// spec: r1 D4, E3
+test "management dates reject unrepresentable responses without rounding" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), s2.retry.ClientSettings {})?
+        defer s2.S2Client.release(move client)
+        for text in ["2025-02-29T00:00:00Z", "2024-02-29", "9999-12-31T23:59:59Z", "1970-01-01T00:00:00.0000000001Z"] {
+            assert (try s2.dates.parse_datetime(text)) is .Err(.ValidationError { .. })
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/basins", 200, "{\"basins\":[{\"name\":\"examples\",\"created_at\":\"$text\"}],\"has_more\":false}")
+            assert (try client.list_basins()) is .Err(.ProtocolError { .. })
+            http.ClientStubCtrl.on_get("/v1/access-tokens", 200, "{\"access_tokens\":[{\"id\":\"test\",\"auto_prefix_streams\":false,\"scope\":{},\"expires_at\":\"$text\"}],\"has_more\":false}")
+            assert (try client.list_access_tokens()) is .Err(.ProtocolError { .. })
+        }
+    }
+}
+
+// spec: r1 D4, C10
+test "metric dates validate both bounds before IO and decode typed series" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), s2.retry.ClientSettings {})?
+        defer s2.S2Client.release(move client)
+        let invalid = s2.types.MetricsOptions { end: .Some(std.time.Timestamp { ns: -1 }) }
+        assert (try client.account_metrics(.ActiveBasins, invalid)) is .Err(.ValidationError { .. })
+        assert (try client.basin_metrics("examples", .AppendOps, invalid)) is .Err(.ValidationError { .. })
+        assert (try client.stream_metrics("examples", "events", .Storage, invalid)) is .Err(.ValidationError { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+        let gauge = r#"{"gauge":{"name":"g","unit":"bytes","values":[[0,1.25],[4294967295,2]]}}"#
+        let sum = r#"{"accumulation":{"name":"a","unit":"operations","interval":"minute","values":[[1,3]]}}"#
+        let record = r#"{"record":{"name":"r","timestamp":4294967295,"fields":{"id":"abc"}}}"#
+        http.ClientStubCtrl.on_get("/v1/metrics", 200, "{\"values\":[$gauge,$sum,$record]}")
+        let result = client.account_metrics(.ActiveBasins)?
+        let .Gauge(g) = result.values[0] else { fail std.NotFound {} }
+        assert g.values[0].timestamp.ns == 0 && g.values[0].value == 1.25
+        let maximum = s2.dates.from_metrics_seconds(std.u32.MAX)
+        assert g.values[1].timestamp == maximum && g.values[1].value == 2.0
+        assert result.values[1] is .Accumulation(a) && a.values[0].timestamp.ns == 1_000_000_000
+        assert result.values[2] is .Record(r) && r.timestamp == maximum
+        let encoded = std.json.encode(result)
+        let decoded = std.json.decode<s2.types.MetricSetResponse>(encoded)?
+        assert decoded.values[0] is .Gauge(series) && series.values[1].timestamp == maximum
+        assert decoded.values[2] is .Record(second) && second.timestamp == maximum
+    }
+}
+
+// spec: r1 D4, E3
+test "metric dates reject invalid points and overflowing seconds" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), s2.retry.ClientSettings {})?
+        defer s2.S2Client.release(move client)
+        for point in ["null", "[]", "[1]", "[1,2,3]", "[-1,1]", "[0.1,5]", "[4294967296,3]", "[3,null]"] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/metrics", 200, "{\"values\":[{\"gauge\":{\"name\":\"g\",\"unit\":\"bytes\",\"values\":[$point]}}]}")
+            assert (try client.account_metrics(.ActiveBasins)) is .Err(.ProtocolError { .. })
+        }
+        for record in [r#"{"name":"r","fields":{},"timestamp":4294967296}"#, r#"{"name":"r","fields":{}}"#] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/metrics", 200, "{\"values\":[{\"record\":$record}]}")
+            assert (try client.account_metrics(.ActiveBasins)) is .Err(.ProtocolError { .. })
+        }
+    }
+}
