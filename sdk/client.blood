@@ -528,10 +528,10 @@ pub fn LiveReadSession.drive(mut live: LiveReadSession, budget_ms: u64 = 20) nee
     }
 }
 
-priv fn LiveReadSession.drive_once(mut live: LiveReadSession, now: f64, budget_ms: u64)
+priv fn LiveReadSession.drive_once(mut live: LiveReadSession, started: f64, budget_ms: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    if live.session.next_action(now) is .Some(action) {
+    if live.session.next_action(started) is .Some(action) {
         match action {
             .Open { request, attempt, query, .. } => {
                 live.request = request

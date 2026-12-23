@@ -128,6 +128,10 @@ For manual control, `stream.producer()` and `stream.append_session()` make
 progress during calls to `drive()`, `wait()`, or `flush()`. Release these
 handles explicitly.
 
+Start at a sequence number with `Query.from_seq_num(n)`, a timestamp in
+milliseconds with `Query.from_timestamp(ms)`, or the current tail with
+`Query.from_tail()`. Use `Query.from_tail(10)` to include the last ten records.
+
 `next_record()` and `next_batch()` block for data and share a cursor. Pass
 `.UntilCaughtUp` to stop at the observed tail. You can then follow new writes
 on the same session. Errors propagate through `?`.
@@ -142,6 +146,27 @@ while reader.next_record(.UntilCaughtUp)? is .Some(record) {
 }
 let next = reader.next_record()?
 ```
+
+To observe heartbeats while waiting for writes, use `next_event()` or
+`next_batch_event()` on the same reader. A heartbeat carries the tail position
+and leaves your count and byte limits unchanged. Switching views keeps every
+unread record. Inspect `reader.state()` for the next sequence number, last
+observed tail, and whether the reader is open or caught up.
+
+```blood
+if reader.next_event()? is .Some(event) {
+    match event {
+        .Record(record) => std.sys.Stdio.eprintln("Record ${record.position.seq_num}"),
+        .Heartbeat(tail) => std.sys.Stdio.eprintln("Tail ${tail.seq_num}"),
+    }
+}
+```
+
+`reader.close()` discards buffered records and ends the request. Further
+normal reads fail with `SessionClosedError`. Use `reader.abort()` to signal
+`AbortedError` instead. When already caught up, `.UntilCaughtUp` still
+returns `.None` immediately, even after shutdown. Keep the deferred
+`release` in either case.
 
 For integration with an event loop, use
 `drive()` and the underlying state machine. Finish a manual pull and collect
