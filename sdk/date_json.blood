@@ -1,0 +1,265 @@
+namespace s2.types
+
+// Keep wire formats local to S2. The same std.time.Timestamp has two
+// representations, so neither is a global Json implementation for Blood.
+priv fn date(text: str, at: u64) -> std.time.Timestamp fails { std.json.Bad } {
+    s2.dates.parse_datetime(text) catch {
+        _ => fail std.json.Bad { at, expected: "representable RFC 3339 timestamp", found: .Str }
+    }
+}
+
+priv fn optional_date(text: Option<str>, at: u64) -> Option<std.time.Timestamp> fails { std.json.Bad } {
+    if text is .Some(value) { .Some(date(value, at)?) } else { .None }
+}
+
+priv fn format_date(t: Option<std.time.Timestamp>) -> Option<str> {
+    if t is .Some(value) { .Some(std.time.format_rfc3339(value)) } else { .None }
+}
+
+@derive(std.Json)
+priv struct BasinInfoJson {
+    priv created_at: str,
+    priv deleted_at: Option<str> = .None,
+    priv location: Option<str> = .None,
+    priv name: str,
+}
+
+impl std.Json for BasinInfo {
+    fn absent() -> BasinInfo fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "BasinInfo", found: .Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> BasinInfo fails { std.json.Bad } {
+        BasinInfo.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> BasinInfo fails { std.json.Bad } {
+        let BasinInfoJson { created_at, deleted_at, location, name } = BasinInfoJson.from_json_at(bytes, mut at, depth)?
+        BasinInfo {
+            created_at: date(created_at, at)?,
+            deleted_at: optional_date(deleted_at, at)?,
+            location,
+            name,
+        }
+    }
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        BasinInfoJson.to_json(BasinInfoJson {
+            created_at: std.time.format_rfc3339(value.created_at),
+            deleted_at: format_date(value.deleted_at),
+            location: value.location.clone(),
+            name: value.name.clone(),
+        }, mut out, mut at)
+    }
+}
+
+@derive(std.Json)
+priv struct StreamInfoJson {
+    priv cipher: Option<EncryptionAlgorithm> = .None,
+    priv created_at: str,
+    priv deleted_at: Option<str> = .None,
+    priv name: str,
+}
+
+impl std.Json for StreamInfo {
+    fn absent() -> StreamInfo fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "StreamInfo", found: .Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> StreamInfo fails { std.json.Bad } {
+        StreamInfo.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> StreamInfo fails { std.json.Bad } {
+        let StreamInfoJson { cipher, created_at, deleted_at, name } = StreamInfoJson.from_json_at(bytes, mut at, depth)?
+        StreamInfo {
+            cipher,
+            created_at: date(created_at, at)?,
+            deleted_at: optional_date(deleted_at, at)?,
+            name,
+        }
+    }
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        StreamInfoJson.to_json(StreamInfoJson {
+            cipher: value.cipher.clone(),
+            created_at: std.time.format_rfc3339(value.created_at),
+            deleted_at: format_date(value.deleted_at),
+            name: value.name.clone(),
+        }, mut out, mut at)
+    }
+}
+
+@derive(std.Json)
+priv struct NetworkPolicyInfoJson {
+    priv created_at: str,
+    priv id: str,
+    priv policy: NetworkPolicy,
+    priv slug: str,
+}
+
+impl std.Json for NetworkPolicyInfo {
+    fn absent() -> NetworkPolicyInfo fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "NetworkPolicyInfo", found: .Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> NetworkPolicyInfo fails { std.json.Bad } {
+        NetworkPolicyInfo.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> NetworkPolicyInfo fails { std.json.Bad } {
+        let NetworkPolicyInfoJson { created_at, id, policy, slug } = NetworkPolicyInfoJson.from_json_at(bytes, mut at, depth)?
+        NetworkPolicyInfo {
+            created_at: date(created_at, at)?,
+            id,
+            policy,
+            slug,
+        }
+    }
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        NetworkPolicyInfoJson.to_json(NetworkPolicyInfoJson {
+            created_at: std.time.format_rfc3339(value.created_at),
+            id: value.id.clone(),
+            policy: value.policy.clone(),
+            slug: value.slug.clone(),
+        }, mut out, mut at)
+    }
+}
+
+@derive(std.Json)
+priv struct AccessTokenInfoJson {
+    priv auto_prefix_streams: bool,
+    priv expires_at: Option<str> = .None,
+    priv id: str,
+    priv network_policy: Option<str> = .None,
+    priv scope: AccessTokenScope,
+}
+
+impl std.Json for AccessTokenInfo {
+    fn absent() -> AccessTokenInfo fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "AccessTokenInfo", found: .Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> AccessTokenInfo fails { std.json.Bad } {
+        AccessTokenInfo.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> AccessTokenInfo fails { std.json.Bad } {
+        let AccessTokenInfoJson { auto_prefix_streams, expires_at, id, network_policy, scope } = AccessTokenInfoJson.from_json_at(bytes, mut at, depth)?
+        AccessTokenInfo {
+            auto_prefix_streams,
+            expires_at: optional_date(expires_at, at)?,
+            id,
+            network_policy,
+            scope,
+        }
+    }
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        AccessTokenInfoJson.to_json(AccessTokenInfoJson {
+            auto_prefix_streams: value.auto_prefix_streams,
+            expires_at: format_date(value.expires_at),
+            id: value.id.clone(),
+            network_policy: value.network_policy.clone(),
+            scope: value.scope.clone(),
+        }, mut out, mut at)
+    }
+}
+
+@derive(std.Json)
+priv struct IssueAccessTokenRequestJson {
+    priv auto_prefix_streams: Option<bool> = .None,
+    priv expires_at: Option<str> = .None,
+    priv id: str,
+    priv network_policy: Option<str> = .None,
+    priv scope: AccessTokenScope,
+}
+
+impl std.Json for IssueAccessTokenRequest {
+    fn absent() -> IssueAccessTokenRequest fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "IssueAccessTokenRequest", found: .Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> IssueAccessTokenRequest fails { std.json.Bad } {
+        IssueAccessTokenRequest.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> IssueAccessTokenRequest fails { std.json.Bad } {
+        let IssueAccessTokenRequestJson { auto_prefix_streams, expires_at, id, network_policy, scope } = IssueAccessTokenRequestJson.from_json_at(bytes, mut at, depth)?
+        IssueAccessTokenRequest {
+            auto_prefix_streams,
+            expires_at: optional_date(expires_at, at)?,
+            id,
+            network_policy,
+            scope,
+        }
+    }
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        IssueAccessTokenRequestJson.to_json(IssueAccessTokenRequestJson {
+            auto_prefix_streams: value.auto_prefix_streams,
+            expires_at: format_date(value.expires_at),
+            id: value.id.clone(),
+            network_policy: value.network_policy.clone(),
+            scope: value.scope.clone(),
+        }, mut out, mut at)
+    }
+}
+
+@derive(std.Json)
+priv struct RecordMetricJson {
+    priv fields: std.Map<str, str>,
+    priv name: str,
+    priv timestamp: u32,
+}
+
+impl std.Json for RecordMetric {
+    fn absent() -> RecordMetric fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "RecordMetric", found: .Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RecordMetric fails { std.json.Bad } {
+        RecordMetric.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RecordMetric fails { std.json.Bad } {
+        let RecordMetricJson { fields, name, timestamp } = RecordMetricJson.from_json_at(bytes, mut at, depth)?
+        RecordMetric {
+            fields,
+            name,
+            timestamp: s2.dates.from_metrics_seconds(timestamp),
+        }
+    }
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        let .Ok(seconds) = try s2.dates.metrics_seconds(value.timestamp) else {
+            std.json.put(mut out, mut at, "null")
+            return
+        }
+        RecordMetricJson.to_json(RecordMetricJson {
+            fields: value.fields.clone(),
+            name: value.name.clone(),
+            timestamp: seconds,
+        }, mut out, mut at)
+    }
+}
+
+/// A sample in a gauge or accumulation series, encoded as [epoch seconds, value].
+@derive(Copy)
+pub struct MetricPoint {
+    pub timestamp: std.time.Timestamp,
+    pub value: f64,
+}
+
+impl std.Json for MetricPoint {
+    fn absent() -> MetricPoint fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "metric point", found: .Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> MetricPoint fails { std.json.Bad } {
+        MetricPoint.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> MetricPoint fails { std.json.Bad } {
+        let raw = std.json.raw_value_at(bytes, mut at, depth)?
+        let pair = std.json.Cursor.new(raw)
+        let invalid = std.json.Bad { at, expected: "[u32, f64]", found: .OpenList }
+        let .Some(first) = pair.next_elem()? else { fail invalid.clone() }
+        let seconds = first.as_u64()?
+        if seconds > std.u32.MAX.to_u64() { fail invalid.clone() }
+        let .Some(second) = pair.next_elem()? else { fail invalid.clone() }
+        let value = second.as_f64()?
+        if pair.next_elem()?.is_some() { fail invalid.clone() }
+        MetricPoint { timestamp: s2.dates.from_metrics_seconds(seconds.to_u32()), value }
+    }
+    fn to_json(point: Self, mut out: [u8], mut at: u64) {
+        let .Ok(seconds) = try s2.dates.metrics_seconds(point.timestamp) else {
+            std.json.put(mut out, mut at, "null")
+            return
+        }
+        std.json.put(mut out, mut at, "[$seconds,")
+        std.json.put_f64(mut out, mut at, point.value)
+        std.json.put(mut out, mut at, "]")
+    }
+}

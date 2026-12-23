@@ -137,6 +137,32 @@ Use `client.list_locations()` and `client.get_default_location()` to inspect
 placement options. `client.set_default_location(name)` affects new basins for
 the whole account.
 
+## Dates and metrics
+
+Use `std.time.Timestamp` for management dates and metrics. Stream record
+timestamps and positions stay in integer milliseconds.
+
+```blood
+let start = s2.dates.parse_datetime("2026-01-01T00:00:00Z")?
+let window = s2.types.MetricsOptions { start: .Some(start) }
+let metrics = client.account_metrics(.ActiveBasins, window)?
+for metric in metrics.values {
+    if metric is .Gauge(gauge) {
+        for point in gauge.values {
+            let when = std.time.format_rfc3339(point.timestamp)
+            std.sys.Stdio.write_out("$when ${point.value}\n")?
+        }
+    }
+}
+```
+
+Metrics queries floor dates to whole Unix seconds in the range `0..=4294967295`.
+Use `s2.dates.from_metrics_seconds(seconds)` to migrate an existing `u32`.
+Blood represents dates as signed nanoseconds since the Unix epoch, spanning
+part of 1677 through part of 2262. An invalid input to `parse_datetime` fails
+with `ValidationError`. A response date outside that range or needing more
+than nanosecond precision fails with `ProtocolError`.
+
 ## Streaming
 
 Use `stream.with_producer()` to batch writes while your code does other work.

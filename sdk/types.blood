@@ -38,10 +38,9 @@ impl std.Json for BasinConfig {
     }
 }
 
-@derive(std.Json)
 pub struct BasinInfo {
-    pub created_at: str,
-    pub deleted_at: Option<str> = .None,
+    pub created_at: std.time.Timestamp,
+    pub deleted_at: Option<std.time.Timestamp> = .None,
     pub location: Option<str> = .None,
     pub name: str,
 }
@@ -80,11 +79,10 @@ pub fn StreamConfig.validate(config: StreamConfig) fails { s2.errors.S2Error } {
     }
 }
 
-@derive(std.Json)
 pub struct StreamInfo {
     pub cipher: Option<EncryptionAlgorithm> = .None,
-    pub created_at: str,
-    pub deleted_at: Option<str> = .None,
+    pub created_at: std.time.Timestamp,
+    pub deleted_at: Option<std.time.Timestamp> = .None,
     pub name: str,
 }
 
@@ -114,19 +112,17 @@ pub struct AccessTokenScope {
     pub streams: Option<ResourceSet> = .None,
 }
 
-@derive(std.Json)
 pub struct AccessTokenInfo {
     pub auto_prefix_streams: bool,
-    pub expires_at: Option<str> = .None,
+    pub expires_at: Option<std.time.Timestamp> = .None,
     pub id: str,
     pub network_policy: Option<str> = .None,
     pub scope: AccessTokenScope,
 }
 
-@derive(std.Json)
 pub struct IssueAccessTokenRequest {
     pub auto_prefix_streams: Option<bool> = .None,
-    pub expires_at: Option<str> = .None,
+    pub expires_at: Option<std.time.Timestamp> = .None,
     pub id: str,
     pub network_policy: Option<str> = .None,
     pub scope: AccessTokenScope,
@@ -143,9 +139,8 @@ pub struct NetworkPolicy {
     pub public_net: Option<PublicNetPolicy> = .None,
 }
 
-@derive(std.Json)
 pub struct NetworkPolicyInfo {
-    pub created_at: str,
+    pub created_at: std.time.Timestamp,
     pub id: str,
     pub policy: NetworkPolicy,
     pub slug: str,
@@ -216,11 +211,10 @@ pub struct LabelMetric {
     pub values: Vec<str>,
 }
 
-@derive(std.Json)
 pub struct RecordMetric {
     pub fields: std.Map<str, str>,
     pub name: str,
-    pub timestamp: u64,
+    pub timestamp: std.time.Timestamp,
 }
 
 @derive(std.Json)
@@ -234,7 +228,7 @@ pub struct ScalarMetric {
 pub struct GaugeMetric {
     pub name: str,
     pub unit: MetricUnit,
-    pub values: Vec<std.json.Value>,
+    pub values: Vec<MetricPoint>,
 }
 
 @derive(std.Json)
@@ -242,7 +236,7 @@ pub struct AccumulationMetric {
     pub interval: TimeseriesInterval,
     pub name: str,
     pub unit: MetricUnit,
-    pub values: Vec<std.json.Value>,
+    pub values: Vec<MetricPoint>,
 }
 
 @derive(std.Json)
@@ -789,7 +783,7 @@ pub struct ListOptions {
 }
 
 pub struct MetricsOptions {
-    pub start: Option<u32> = .None,
-    pub end: Option<u32> = .None,
+    pub start: Option<std.time.Timestamp> = .None,
+    pub end: Option<std.time.Timestamp> = .None,
     pub interval: Option<TimeseriesInterval> = .None,
 }

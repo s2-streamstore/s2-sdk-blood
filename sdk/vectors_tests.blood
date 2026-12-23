@@ -128,8 +128,13 @@ priv fn wall_time(seconds: i64, millis: u64) -> Option<std.time.Timestamp> {
     .Some(std.time.Timestamp { ns: seconds * 1_000_000_000 + millis.to_i64() * 1_000_000 })
 }
 
+// spec: r1 D4, C10
 test "dates.json" {
-    provide { std.sys.Host } {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), s2.retry.ClientSettings {})?
+        defer s2.S2Client.release(move client)
+        http.ClientStubCtrl.on_get("/v1/metrics", 200, r#"{"values":[]}"#)
+        http.ClientStubCtrl.on_post("/v1/access-tokens", 201, r#"{"access_token":"test"}"#)
         let data = fixture("dates")?
         let cases = std.json.Cursor.new(data).field("cases")?
         let passed: u64 = 0
@@ -139,17 +144,33 @@ test "dates.json" {
             let expect = v.field("expect")?
             let seconds = std.num.parse_i64(v.field("epoch_secs")?.as_str()?)?
             let millis = v.u64_or("subsec_millis", 0)?
-            if v.field("field")?.as_str()? == "metrics.timestamp" {
+            let before = http.ClientStubCtrl.request_count()
+            let field = v.field("field")?.as_str()?
+            assert field == "metrics.timestamp" || field == "access_token.expires_at"
+            if field == "metrics.timestamp" {
                 let .Some(timestamp) = wall_time(seconds, millis) else { fail std.NotFound {} }
-                let got = try s2.dates.metrics_seconds(timestamp)
+                let got = try client.account_metrics(.ActiveBasins, s2.types.MetricsOptions { start: .Some(timestamp), end: .Some(timestamp) })
                 match got {
-                    .Ok(actual) => assert (name.clone(), "$actual") == (name.clone(), expect.field("unix_secs")?.as_str()?),
-                    .Err(err) => assert (name.clone(), err.kind()) == (name.clone(), expect.as_str()?),
+                    .Ok(_) => {
+                        let secs = expect.field("unix_secs")?.as_str()?
+                        let requests = http.ClientStubCtrl.requests()
+                        assert requests.len() == before + 1
+                        assert (name.clone(), requests[before].url.clone()) == (name.clone(), "https://a.s2.dev/v1/metrics?set=active-basins&start=$secs&end=$secs")
+                    },
+                    .Err(err) => {
+                        assert (name.clone(), err.kind()) == (name.clone(), expect.as_str()?)
+                        assert http.ClientStubCtrl.request_count() == before
+                    },
                 }
                 passed += 1
             } else if wall_time(seconds, millis) is .Some(timestamp) {
-                let text = std.time.format_rfc3339(timestamp)
-                assert s2.dates.parse_datetime(text)?.ns == timestamp.ns
+                let _ = client.issue_access_token(s2.types.IssueAccessTokenRequest {
+                    id: "test", expires_at: .Some(timestamp), scope: s2.types.AccessTokenScope {},
+                })?
+                let requests = http.ClientStubCtrl.requests()
+                let .Json { data } = requests[before].body else { fail std.NotFound {} }
+                let text = std.json.Cursor.new(data).field("expires_at")?.as_str()?
+                assert std.time.parse_rfc3339(text)? == timestamp
                 assert expect.as_str()? == "valid"
                 passed += 1
             } else {

@@ -1,9 +1,28 @@
 namespace s2.dates
 
+/// Parse a date without losing precision. Blood's RFC 3339 parser accepts
+/// extra fractional digits and truncates after nanoseconds.
 pub fn parse_datetime(text: str) -> std.time.Timestamp fails { s2.errors.S2Error } {
+    let bytes: [u8] = text
+    if bytes.len > 29 && bytes[19] == 46 {
+        // Walk from the decimal point. With a short fraction the tenth
+        // byte can already be part of a numeric time zone offset.
+        let i: u64 = 20
+        while i < bytes.len && bytes[i] >= 48 && bytes[i] <= 57 {
+            if i >= 29 && bytes[i] != 48 {
+                fail s2.errors.validation("parse date-time", "timestamp exceeds nanosecond precision")
+            }
+            i += 1
+        }
+    }
     std.time.parse_rfc3339(text) catch {
         std.Malformed { .. } => fail s2.errors.validation("parse date-time", "expected a representable RFC 3339 date-time")
     }
+}
+
+/// Convert a whole epoch second from the metrics API to a native date.
+pub fn from_metrics_seconds(seconds: u32) -> std.time.Timestamp {
+    std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 }
 }
 
 pub fn metrics_seconds(timestamp: std.time.Timestamp) -> u32 fails { s2.errors.S2Error } {
