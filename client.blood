@@ -370,27 +370,30 @@ priv fn S2Stream.wire(s: S2Stream, ctx: s2.errors.Context) -> s2.transport.Sessi
     s2.transport.SessionWire.new(s.client.config, s.client.flag, s.route, s.records_path(), ctx)
 }
 
-priv fn S2Stream.append_config(s: S2Stream, config: s2.append_session.Config) -> s2.append_session.Config {
-    let out = config.clone()
+priv fn S2Stream.append_defaults(s: S2Stream) -> s2.append_session.Config {
     let settings = s.client.config.settings()
-    out.retry = settings.retry.clone()
-    out.connection_timeout = settings.connection_timeout
-    out.request_timeout = settings.request_timeout
-    out
+    s2.append_session.Config { retry: settings.retry.clone(), connection_timeout: settings.connection_timeout,
+        request_timeout: settings.request_timeout }
 }
 
-pub fn S2Stream.append_session(s: S2Stream, config: s2.append_session.Config = s2.append_session.Config {}) -> LiveAppendSession fails { s2.errors.S2Error } {
+pub fn S2Stream.append_session(s: S2Stream, config: Option<s2.append_session.Config> = .None) -> LiveAppendSession fails { s2.errors.S2Error } {
     let ctx = s.context("append_session", false)
     s2.transport.check_open(s.client.flag, ctx)?
-    let session = s2.append_session.AppendSession.new(s.append_config(config), ctx)?
-    LiveAppendSession { session: move session, wire: s.wire(ctx) }
+    let options = config ?? s.append_defaults()
+    let session = s2.append_session.AppendSession.new(options, ctx)?
+    let wire = s.wire(ctx)
+    wire.set_timeouts(options.connection_timeout, options.request_timeout)
+    LiveAppendSession { session: move session, wire: move wire }
 }
 
-pub fn S2Stream.producer(s: S2Stream, batching: s2.records.BatchingConfig, config: s2.append_session.Config = s2.append_session.Config {}) -> LiveProducer fails { s2.errors.S2Error } {
+pub fn S2Stream.producer(s: S2Stream, batching: s2.records.BatchingConfig, config: Option<s2.append_session.Config> = .None) -> LiveProducer fails { s2.errors.S2Error } {
     let ctx = s.context("producer", false)
     s2.transport.check_open(s.client.flag, ctx)?
-    let producer = s2.producer.Producer.new(batching, s.append_config(config), ctx)?
-    LiveProducer { producer: move producer, wire: s.wire(ctx) }
+    let options = config ?? s.append_defaults()
+    let producer = s2.producer.Producer.new(batching, options, ctx)?
+    let wire = s.wire(ctx)
+    wire.set_timeouts(options.connection_timeout, options.request_timeout)
+    LiveProducer { producer: move producer, wire: move wire }
 }
 
 pub fn S2Stream.read_session(s: S2Stream, query: s2.read_session.Query, policy: s2.read_session.RetryPolicy = .Budgeted) -> LiveReadSession fails { s2.errors.S2Error } {

@@ -6,6 +6,38 @@ priv fn batch() -> s2.records.AppendBatch fails { s2.errors.S2Error } {
     s2.records.AppendBatch.new([s2.records.AppendRecord.new(b"hello".to_vec(), [], .None)?], .Some(1), .None)?
 }
 
+test "live append options override client retry policy and timeouts" {
+    provide { std.sys.Host } {
+        let settings = s2.retry.ClientSettings { connection_timeout: 3.0, request_timeout: 5.0 }
+        let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.defaults(), settings)?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let config = s2.append_session.Config { connection_timeout: 1.0, request_timeout: 2.0,
+            retry: s2.retry.RetryConfig { append_retry_policy: .NoSideEffects } }
+        let live = stream.append_session(.Some(config))?
+        defer s2.LiveAppendSession.release(move live)
+        let _ = live.session.submit(batch()?, 0.0)
+        assert live.session.next_action(0.0) is .Some(.Open { .. })
+        assert live.session.wake_at() == .Some(1.0)
+        live.session.connected(0.0)
+        assert live.session.wake_at() == .Some(2.0)
+        live.session.establish(0.0)
+        assert live.session.next_action(0.0) is .Some(.Send(_))
+        live.session.attempt_error(.ConnectionLostError { context: s2.errors.Context { operation: "append" },
+            unprocessed: false, message: "ack lost" }, 0.0, 0.0, .None)
+        assert live.session.closed() is .Some(.Err(_))
+
+        let defaulted = stream.producer(s2.records.BatchingConfig { linger: 0.0 })?
+        defer s2.LiveProducer.release(move defaulted)
+        let _ = defaulted.producer.submit(s2.records.AppendRecord.new([], [], .None)?, 0.0)
+        assert defaulted.producer.next_action(0.0) is .Some(.Open { .. })
+        assert defaulted.producer.wake_at() == .Some(3.0)
+    }
+}
+
 test "unary records request headers, base64, query and decoded responses" {
     provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
         let base = "http://127.0.0.1:8080"

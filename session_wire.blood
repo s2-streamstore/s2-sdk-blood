@@ -14,6 +14,7 @@ pub linear struct SessionWire {
     priv eof: bool = false,
     priv status: u16 = 0,
     priv request_deadline: u64 = 0,
+    priv timeouts: Option<(f64, f64)> = .None,
     priv headers: http.ClientHeaders = http.ClientHeaders.new(),
 }
 
@@ -31,6 +32,10 @@ pub fn SessionWire.new(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<
 }
 
 pub fn SessionWire.client_is_closed(w: SessionWire) -> bool { closed(w.flag) }
+
+pub fn SessionWire.set_timeouts(mut w: SessionWire, connection: f64, request: f64) {
+    w.timeouts = .Some((connection, request))
+}
 
 pub fn SessionWire.release(move w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let SessionWire { flag, socket, .. } = move w
@@ -93,7 +98,10 @@ pub fn SessionWire.open(mut w: SessionWire, method: http.Method, query: Option<s
         let source = std.sys.TlsRoots.system_roots() catch { _ => fail w.connect_error() }
         tls.TrustStore.from_source(source) catch { _ => fail w.connect_error() }
     } else { tls.TrustStore.new() }
-    let deadline = http.read_deadline(std.sys.Clock.now(), req.timeout.connect_ms)
+    let (connect_ms, request_ms) = if w.timeouts is .Some((connection, request)) {
+        (milliseconds(connection), milliseconds(request))
+    } else { (req.timeout.connect_ms, req.timeout.headers_ms) }
+    let deadline = http.read_deadline(std.sys.Clock.now(), connect_ms)
     let cfg = http.H2Config.streaming()
     cfg.max_send_buffered = MAX_RESPONSE_BYTES
     let socket = http.H2Socket.connect(url, http.H2Policy { allow_http: true, allow_private_ips: true }, roots, cfg, deadline) catch {
@@ -115,7 +123,7 @@ pub fn SessionWire.open(mut w: SessionWire, method: http.Method, query: Option<s
     w.offset = 0
     w.eof = false
     w.status = 0
-    w.request_deadline = http.read_deadline(std.sys.Clock.now(), req.timeout.headers_ms)
+    w.request_deadline = http.read_deadline(std.sys.Clock.now(), request_ms)
     w.headers = http.ClientHeaders.new()
 }
 
