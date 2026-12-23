@@ -148,6 +148,10 @@ priv fn exercise(url: str)
     let at_tail = stream.read(query(6, .Some(1), .None))?
     require(at_tail.records.is_empty(), "read at the tail returned records")?
     read_live(stream)?
+    let limited = stream.read_session(s2.read_session.Query.from_seq_num(1, .{ count: .Some(1) }))?
+    defer s2.LiveReadSession.release(move limited)
+    require(limited.next_record()?.is_some() && !limited.session.is_open(), "count ends the reader")?
+    require(limited.session.next_action(s2.transport.now_seconds()).is_none(), "read left a pending reset")?
     follow_after_catch_up(stream)?
     basin.delete_stream(events)?
     stream_deleted = true
