@@ -148,10 +148,42 @@ priv fn exercise(url: str)
     let at_tail = stream.read(query(6, .Some(1), .None))?
     require(at_tail.records.is_empty(), "read at the tail returned records")?
     read_live(stream)?
+    follow_after_catch_up(stream)?
     basin.delete_stream(events)?
     stream_deleted = true
     client.delete_basin(name)?
     basin_deleted = true
+}
+
+// spec: A4, R6a, R8. Switch views, catch up twice and resume on the same session.
+priv fn follow_after_catch_up(stream: s2.S2Stream)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let reader = stream.read_session(s2.read_session.Query.from_seq_num(4))?
+    defer s2.LiveReadSession.release(move reader)
+    require(reader.next_record()? is .Some(first) && first.position.seq_num == 4, "first record")?
+    require(reader.next_batch(.UntilCaughtUp)? is .Some(rest) && rest.records.len() == 1 &&
+        rest.records[0].position.seq_num == 5, "batch after first record")?
+    require(reader.next_record(.UntilCaughtUp)?.is_none(), "caught up record view")?
+    require(reader.next_batch(.UntilCaughtUp)?.is_none(), "caught up batch view")?
+
+    let writer = stream.append_session(.Some(.{ max_unacked_batches: 1 }))?
+    defer s2.LiveAppendSession.release(move writer)
+    let a = writer.submit(batch("after-a", 6)?)?
+    let b = writer.submit(batch("after-b", 7)?)?
+    require(writer.wait(b)?.start is .Some(second) && second.seq_num == 7, "second ticket")?
+    require(writer.wait(a)?.start is .Some(first) && first.seq_num == 6, "first ticket")?
+    require((try writer.wait(a)).is_err(), "ticket was already collected")?
+    require(reader.next_record()? is .Some(next) && next.position.seq_num == 6, "follow after catch-up")?
+
+    let producer = stream.producer(.{ max_batch_bytes: 16, fencing_token: .Some("lite-fence") })?
+    defer s2.LiveProducer.release(move producer)
+    let oversized = s2.records.AppendRecord.new(b"too large".to_vec())?
+    require((try producer.submit(move oversized)).is_err(), "oversized submission")?
+    let ticket = producer.submit(s2.records.AppendRecord.new(b"ok".to_vec())?)?
+    require(producer.wait(ticket)?.seq_num == 8, "wait drives linger without an explicit flush")?
+    require((try producer.wait(ticket)).is_err(), "duplicate producer wait")?
 }
 
 priv fn run_if_configured(url: Option<str>) -> bool

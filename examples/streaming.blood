@@ -4,26 +4,16 @@ priv fn produce(stream: s2.S2Stream)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    let live = stream.producer(s2.records.BatchingConfig {})?
-    defer s2.LiveProducer.release(move live)
+    let producer = stream.producer()?
+    defer s2.LiveProducer.release(move producer)
 
-    let first = s2.records.AppendRecord.new(b"one".to_vec(), [], .None)?
-    let second = s2.records.AppendRecord.new(b"two".to_vec(), [], .None)?
-    let now = s2.transport.now_seconds()
-    let first_ticket = live.producer.submit(first, now)
-    let second_ticket = live.producer.submit(second, now)
-    let cut = live.producer.flush(now)?
-    let deadline = std.sys.Clock.now() + 8_000_000_000
-    while std.sys.Clock.now() < deadline && live.producer.flushed(cut).is_none() {
-        live.drive()?
-    }
-    let .Some(result) = live.producer.flushed(cut) else {
-        fail s2.errors.validation("streaming", "producer flush timed out")
-    }
-    if result is .Err(error) { fail error.clone() }
-    if !(live.producer.take_outcome(first_ticket) is .Some(.Ok(first_ack)) && first_ack.seq_num == 0 &&
-        live.producer.take_outcome(second_ticket) is .Some(.Ok(second_ack)) && second_ack.seq_num == 1) {
-        fail s2.errors.validation("streaming", "expected producer acknowledgments at sequence numbers 0 and 1")
+    let first = producer.submit(s2.records.AppendRecord.new(b"one".to_vec())?)?
+    let second = producer.submit(s2.records.AppendRecord.new(b"two".to_vec())?)?
+    producer.flush()?
+    let a = producer.wait(first)?
+    let b = producer.wait(second)?
+    if a.seq_num != 0 || b.seq_num != 1 {
+        fail s2.errors.validation("streaming", "expected sequence numbers 0 and 1")
     }
 }
 
@@ -31,44 +21,21 @@ priv fn catch_up(stream: s2.S2Stream)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    let live = stream.read_session(s2.read_session.Query {
-        start: s2.numbers.ReadStart { position: .SeqNum(0) },
-        stop: s2.numbers.ReadStop {},
-    })?
-    defer s2.LiveReadSession.release(move live)
+    let reader = stream.read_session(s2.read_session.Query.from_seq_num(0))?
+    defer s2.LiveReadSession.release(move reader)
 
     let expected: Vec<str> = ["one", "two"]
     let next: u64 = 0
-    let deadline = std.sys.Clock.now() + 8_000_000_000
-    while std.sys.Clock.now() < deadline {
-        if !live.session.start_pull(s2.read_session.until_caught_up(.Records)) {
-            fail s2.errors.validation("streaming", "could not start a catch-up pull")
+    while reader.next_record(.UntilCaughtUp)? is .Some(record) {
+        if next >= expected.len() || record.position.seq_num != next || !std.bytes.eq(record.body, expected[next]) {
+            fail s2.errors.validation("streaming", "read session returned an unexpected record")
         }
-        while std.sys.Clock.now() < deadline {
-            live.drive()
-            if live.session.take_item() is .Some(item) {
-                match item {
-                    .Record(record) => {
-                        if next >= expected.len() || record.position.seq_num != next || !std.bytes.eq(record.body, expected[next]) {
-                            fail s2.errors.validation("streaming", "read session returned an unexpected record")
-                        }
-                        std.sys.Stdio.write_out("Read ${expected[next]} at sequence number $next\n") catch {
-                            _ => fail s2.errors.validation("streaming", "could not write output"),
-                        }
-                        next += 1
-                        break
-                    },
-                    .Done => {
-                        if next != expected.len() { fail s2.errors.validation("streaming", "read session ended before both records") }
-                        return
-                    },
-                    .Error(error) => fail error.clone(),
-                    .Batch(_) => fail s2.errors.validation("streaming", "expected the record view"),
-                }
-            }
+        std.sys.Stdio.write_out("Read ${expected[next]} at sequence number $next\n") catch {
+            _ => fail s2.errors.validation("streaming", "could not write output"),
         }
+        next += 1
     }
-    fail s2.errors.validation("streaming", "read session timed out")
+    if next != expected.len() { fail s2.errors.validation("streaming", "read session ended before both records") }
 }
 
 pub fn main() -> u8 {

@@ -35,7 +35,7 @@ pub fn is_command_record(headers: [Header]) -> bool {
     headers.len == 1 && headers[0].name.is_empty()
 }
 
-pub fn AppendRecord.new(move body: Vec<u8>, move headers: Vec<Header>, timestamp: Option<u64>) -> AppendRecord fails { s2.errors.S2Error } {
+pub fn AppendRecord.new(move body: Vec<u8>, move headers: Vec<Header> = [], timestamp: Option<u64> = .None) -> AppendRecord fails { s2.errors.S2Error } {
     if record_size(body, headers) > MAX_RECORD_BYTES {
         fail s2.errors.validation("construct append record", "metered record size exceeds 1 MiB")
     }
@@ -78,7 +78,7 @@ pub struct AppendBatch {
     priv bytes: u64,
 }
 
-pub fn AppendBatch.new(move records: Vec<AppendRecord>, match_seq_num: Option<u64>, fencing_token: Option<str>) -> AppendBatch fails { s2.errors.S2Error } {
+pub fn AppendBatch.new(move records: Vec<AppendRecord>, match_seq_num: Option<u64> = .None, fencing_token: Option<str> = .None) -> AppendBatch fails { s2.errors.S2Error } {
     let operation = "construct append batch"
     let count = records.len()
     if count == 0 || count > MAX_BATCH_RECORDS { fail s2.errors.validation(operation, "expected 1 to 1000 records") }

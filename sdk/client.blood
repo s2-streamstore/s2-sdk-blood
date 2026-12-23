@@ -298,6 +298,18 @@ pub fn S2Stream.check_tail(s: S2Stream) -> s2.StreamPosition needs { http.Client
     s2.transport.json<s2.types.TailResponse>(response, ctx)?.tail
 }
 
+/// Append a single record and return the position assigned by S2.
+pub fn S2Stream.append_record(
+    s: S2Stream,
+    move record: s2.records.AppendRecord,
+    match_seq_num: Option<u64> = .None,
+    fencing_token: Option<str> = .None,
+) -> s2.StreamPosition needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let batch = s2.records.AppendBatch.new([move record], match_seq_num, fencing_token)?
+    let ack = s.append(batch)?
+    ack.start ?? fail s2.transport.protocol(s.context("append", false), "append ack missing start position")
+}
+
 pub fn S2Stream.append(s: S2Stream, batch: s2.records.AppendBatch) -> s2.proto.AppendAck needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let ctx = s.context("append", false)
     s2.transport.check_open(s.client.flag, ctx)?
@@ -386,7 +398,7 @@ pub fn S2Stream.append_session(s: S2Stream, config: Option<s2.append_session.Con
     LiveAppendSession { session: move session, wire: move wire }
 }
 
-pub fn S2Stream.producer(s: S2Stream, batching: s2.records.BatchingConfig, config: Option<s2.append_session.Config> = .None) -> LiveProducer fails { s2.errors.S2Error } {
+pub fn S2Stream.producer(s: S2Stream, batching: s2.records.BatchingConfig = s2.records.BatchingConfig {}, config: Option<s2.append_session.Config> = .None) -> LiveProducer fails { s2.errors.S2Error } {
     let ctx = s.context("producer", false)
     s2.transport.check_open(s.client.flag, ctx)?
     let options = config ?? s.append_defaults()
@@ -439,7 +451,7 @@ pub fn LiveAppendSession.drive(mut live: LiveAppendSession, budget_ms: u64 = 20)
         }
         if !(action is .Send(_)) { return }
     }
-    let event = live.wire.poll(budget_ms)
+    let event = live.wire.poll(budget_ms, live.session.wake_at())
     let now = s2.transport.now_seconds()
     match event {
         .Established => live.session.establish(now),
@@ -474,7 +486,7 @@ pub fn LiveProducer.drive(mut live: LiveProducer, budget_ms: u64 = 20) needs { s
         }
         if !(action is .Send(_)) { return }
     }
-    let event = live.wire.poll(budget_ms)
+    let event = live.wire.poll(budget_ms, live.producer.wake_at())
     let now = s2.transport.now_seconds()
     match event {
         .Established => live.producer.establish(now),
@@ -515,7 +527,10 @@ pub fn LiveReadSession.drive(mut live: LiveReadSession, budget_ms: u64 = 20) nee
             .Retire(_) => { live.wire.retire(); return },
         }
     }
-    if !live.reading { return }
+    if !live.reading {
+        s2.transport.sleep_until(live.session.wake_at(), budget_ms)
+        return
+    }
     let event = live.wire.poll(budget_ms)
     let now = s2.transport.now_seconds()
     let request = live.request

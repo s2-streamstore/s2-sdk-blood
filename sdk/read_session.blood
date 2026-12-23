@@ -2,7 +2,12 @@ namespace s2.read_session
 
 pub struct Query {
     pub start: s2.numbers.ReadStart,
-    pub stop: s2.numbers.ReadStop,
+    pub stop: s2.numbers.ReadStop = s2.numbers.ReadStop {},
+}
+
+/// Start at a sequence number. Without a stop condition a session follows the stream.
+pub fn Query.from_seq_num(seq_num: u64, stop: s2.numbers.ReadStop = s2.numbers.ReadStop {}) -> Query {
+    Query { start: .{ position: .SeqNum(seq_num) }, stop }
 }
 
 pub fn Query.validate(q: Query) fails { s2.errors.S2Error } { q.stop.validate()? }

@@ -1,0 +1,119 @@
+namespace s2
+
+/// Wait for capacity and return a ticket. Call wait once per ticket to collect its acknowledgment.
+pub fn LiveProducer.submit(mut live: LiveProducer, move record: s2.records.AppendRecord) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    if live.wire.client_is_closed() { live.drive()? }
+    let ticket = live.producer.submit(move record, s2.transport.now_seconds())
+    while live.producer.submission(ticket) is .Waiting { live.drive()? }
+    require_accepted(live.producer.take_submission(ticket))?
+    ticket
+}
+
+/// Send the partial batch and wait for all records accepted so far. Tickets remain collectible.
+pub fn LiveProducer.flush(mut live: LiveProducer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let cut = live.producer.flush(s2.transport.now_seconds())?
+    loop {
+        if live.producer.flushed(cut) is .Some(result) {
+            if result is .Err(error) { fail error.clone() }
+            return
+        }
+        live.drive()?
+    }
+}
+
+/// Drive the producer until the ticket settles, then consume its outcome.
+pub fn LiveProducer.wait(mut live: LiveProducer, ticket: u64) -> s2.producer.RecordAck
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    require_accepted(live.producer.submission(ticket))?
+    loop {
+        if live.producer.take_outcome(ticket) is .Some(result) {
+            return match move result {
+                .Ok(ack) => move ack,
+                .Err(error) => fail error,
+            }
+        }
+        live.drive()?
+    }
+}
+
+/// Wait for capacity to accept a batch. Multiple tickets can be in flight together.
+pub fn LiveAppendSession.submit(mut live: LiveAppendSession, move batch: s2.records.AppendBatch) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    if live.wire.client_is_closed() { live.drive() }
+    let ticket = live.session.submit(move batch, s2.transport.now_seconds())
+    while live.session.submission(ticket) is .Waiting { live.drive() }
+    require_accepted(live.session.take_submission(ticket))?
+    ticket
+}
+
+/// Drive the append session until the ticket settles, then consume its outcome.
+pub fn LiveAppendSession.wait(mut live: LiveAppendSession, ticket: u64) -> s2.proto.AppendAck
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    require_accepted(live.session.submission(ticket))?
+    loop {
+        if live.session.take_outcome(ticket) is .Some(result) {
+            return match move result {
+                .Ok(ack) => move ack,
+                .Err(error) => fail error,
+            }
+        }
+        live.drive()
+    }
+}
+
+priv fn require_accepted(status: s2.append_session.Submission) fails { s2.errors.S2Error } {
+    if status is .Rejected(error) { fail error.clone() }
+    if !(status is .Accepted) { fail s2.errors.validation("append", "ticket has not been accepted") }
+}
+
+@derive(Copy)
+pub enum ReadMode { Follow, UntilCaughtUp }
+
+priv fn LiveReadSession.pull(mut live: LiveReadSession, view: s2.read_session.View, catch_up: bool) -> s2.read_session.Item
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    if live.wire.client_is_closed() { live.drive() }
+    if !live.session.start_pull(.{ view, catch_up }) {
+        fail s2.errors.validation("read", "another pull is pending or has an uncollected result")
+    }
+    loop {
+        if live.session.take_item() is .Some(item) {
+            if item is .Error(error) { fail error.clone() }
+            return move item
+        }
+        live.drive()
+    }
+}
+
+/// Block for a record or clean end. With UntilCaughtUp, None at the tail leaves the session open.
+pub fn LiveReadSession.next_record(mut live: LiveReadSession, mode: ReadMode = .Follow) -> Option<s2.records.SequencedRecord>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let item = live.pull(.Records, mode is .UntilCaughtUp)?
+    if item is .Record(record) { return .Some(move record) }
+    .None
+}
+
+/// Return the unread part of the next batch, sharing the same cursor as next_record.
+pub fn LiveReadSession.next_batch(mut live: LiveReadSession, mode: ReadMode = .Follow) -> Option<s2.proto.ReadBatch>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let item = live.pull(.Batches, mode is .UntilCaughtUp)?
+    if item is .Batch(batch) { return .Some(move batch) }
+    .None
+}
