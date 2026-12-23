@@ -1,0 +1,67 @@
+name: Sync specs submodule
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+
+on:
+  repository_dispatch:
+    types: [s2-specs-update]
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "s2-specs"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  update-specs:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          submodules: true
+
+      - name: Update Submodules
+        id: submodules
+        uses: sgoudham/update-git-submodules@85ea2b33c7a1e8ac4746d0726c74f26d01c46816 # v2.1.3
+        with:
+          submodules: s2-specs
+
+      - name: Create Pull Request
+        id: pr
+        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
+        with:
+          committer: s2-helper[bot] <194906454+s2-helper[bot]@users.noreply.github.com>
+          author: s2-helper[bot] <194906454+s2-helper[bot]@users.noreply.github.com>
+          add-paths: s2-specs
+          sign-commits: true
+          title: "chore: update s2-specs to ${{ steps.submodules.outputs['s2-specs--latestShortCommitSha'] }}"
+          branch: "specs/update-s2-specs"
+          base: main
+          delete-branch: true
+          body: |
+            ## s2-specs Update
+
+            ${{ steps.submodules.outputs.prBody }}
+
+            Blood uses hand-written codecs. Check the shared vectors and error codes
+            against this revision and review API changes for required SDK updates.
+
+            **Commit:** ${{ steps.submodules.outputs['s2-specs--latestCommitSha'] }}
+
+      # GITHUB_TOKEN can suppress pull_request events. Run CI on the PR branch
+      # so GitHub reports the checks on the proposed commit.
+      - name: Run CI on the update branch
+        if: steps.submodules.outputs['s2-specs--updated'] == 'true' && steps.pr.outputs.pull-request-number
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --ref specs/update-s2-specs
