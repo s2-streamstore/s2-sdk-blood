@@ -168,9 +168,28 @@ normal reads fail with `SessionClosedError`. Use `reader.abort()` to signal
 returns `.None` immediately, even after shutdown. Keep the deferred
 `release` in either case.
 
-For integration with an event loop, use
-`drive()` and the underlying state machine. Finish a manual pull and collect
-its item before switching to a blocking read. See the
+For a worker that alternates reads with other work, use `poll_event()` or
+`poll_batch_event()`. Each call consumes a buffered event or takes one
+transport step. `.Pending` leaves the next event available to any read view.
+
+```blood
+match reader.poll_batch_event(5)? {
+    .Pending => (),
+    .Ready(.Heartbeat(tail)) => std.sys.Stdio.eprintln("Tail ${tail.seq_num}"),
+    .Ready(.Batch(batch)) => std.sys.Stdio.eprintln("Read ${batch.records.len()} records"),
+    .Done => std.sys.Stdio.eprintln("Read complete"),
+}
+```
+
+The argument is a socket polling interval in milliseconds. Connecting and
+writing can take longer, so keep network work off the UI thread. On a scoped
+producer, `writer.try_wait(ticket)?` collects a settled acknowledgment or
+returns `.None` while the worker is still sending. It consumes the outcome
+once, just like `wait()`. On a manual producer or append session, call
+`drive()` to make progress between checks.
+
+For lower-level control use `drive()` and the underlying state machine.
+Finish a manual pull and collect its item before switching views. See the
 [streaming example](examples/streaming.blood) for a runnable program.
 
 ## Tests and conformance

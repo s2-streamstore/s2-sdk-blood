@@ -324,12 +324,21 @@ priv fn read_live(port: u16, limit: str, reset: std.sync.WaitFlag) -> Result<boo
             else { s2.numbers.ReadStop { bytes: .Some(17) } }
         let live = stream.read_session(s2.read_session.Query.from_seq_num(1, stop))?
         defer s2.LiveReadSession.release(move live)
+        // Connecting takes one step. Demand must be withdrawn before changing views.
+        if !(live.poll_batch_event(1)? is .Pending && live.state().next_seq_num == .Some(1)) {
+            return .Err("first poll advanced the cursor")
+        }
         if !(live.next_event()? is .Some(.Heartbeat(tail)) && tail.seq_num == 1 && live.state().is_caught_up) {
             return .Err("missing first heartbeat")
         }
         if live.next_record(.UntilCaughtUp)?.is_some() { return .Err("expected immediate catch-up") }
-        if !(live.next_batch_event()? is .Some(.Heartbeat(tail)) && tail.seq_num == 1) {
-            return .Err("missing second heartbeat")
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        loop {
+            if std.sys.Clock.now() >= deadline { return .Err("missing second heartbeat") }
+            let polled = live.poll_batch_event(2)?
+            if polled is .Pending { continue }
+            if !(polled is .Ready(.Heartbeat(tail)) && tail.seq_num == 1) { return .Err("bad polled heartbeat") }
+            break
         }
         if !(live.next_record()? is .Some(record) && record.position.seq_num == 1 && record.body == b"hello".to_vec()) {
             return .Err("unexpected first record")
@@ -338,11 +347,12 @@ priv fn read_live(port: u16, limit: str, reset: std.sync.WaitFlag) -> Result<boo
         if !reset.wait_timeout(3_000_000_000) { return .Err("no reset while paused") }
         let state = live.state()
         if !state.is_open || state.is_caught_up || state.next_seq_num != .Some(2) { return .Err("invalid paused state") }
-        if !(live.next_batch_event()? is .Some(.Batch(batch)) && batch.records.len() == 1 &&
+        if !(live.poll_batch_event(1)? is .Ready(.Batch(batch)) && batch.records.len() == 1 &&
             batch.records[0].position.seq_num == 2 && batch.records[0].body == b"world".to_vec()) {
             return .Err("missing buffered record")
         }
-        .Ok(!live.state().is_open && live.state().is_caught_up && live.next_event()?.is_none() && live.next_batch()?.is_none())
+        .Ok(!live.state().is_open && live.state().is_caught_up && live.next_event()?.is_none() &&
+            live.next_batch()?.is_none() && live.poll_event()? is .Done && live.poll_batch_event()? is .Done)
     } catch { error => .Err(error.message()) }
 }
 
