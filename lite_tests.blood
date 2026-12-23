@@ -36,8 +36,8 @@ priv fn append_live(stream: s2.S2Stream)
     while std.sys.Clock.now() < deadline && live.session.closed().is_none() { live.drive() }
     let .Some(result) = live.session.closed() else { fail s2.errors.validation("s2-lite integration", "append session timed out") }
     if result is .Err(error) { fail error.clone() }
-    let .Some(.Ok(a)) = live.session.outcome(first) else { fail s2.errors.validation("s2-lite integration", "missing first append ack") }
-    let .Some(.Ok(b)) = live.session.outcome(second) else { fail s2.errors.validation("s2-lite integration", "missing second append ack") }
+    let .Some(.Ok(a)) = live.session.take_outcome(first) else { fail s2.errors.validation("s2-lite integration", "missing first append ack") }
+    let .Some(.Ok(b)) = live.session.take_outcome(second) else { fail s2.errors.validation("s2-lite integration", "missing second append ack") }
     require(a.start is .Some(start) && start.seq_num == 2, "first append ack")?
     require(b.end is .Some(end) && end.seq_num == 4, "second append ack")?
 }
@@ -56,8 +56,8 @@ priv fn produce_live(stream: s2.S2Stream)
     while std.sys.Clock.now() < deadline && live.producer.flushed(cut).is_none() { live.drive()? }
     let .Some(result) = live.producer.flushed(cut) else { fail s2.errors.validation("s2-lite integration", "producer flush timed out") }
     if result is .Err(error) { fail error.clone() }
-    require(live.producer.outcome(first) is .Some(.Ok(a)) && a.seq_num == 4, "first producer ack")?
-    require(live.producer.outcome(second) is .Some(.Ok(b)) && b.seq_num == 5, "second producer ack")?
+    require(live.producer.take_outcome(first) is .Some(.Ok(a)) && a.seq_num == 4, "first producer ack")?
+    require(live.producer.take_outcome(second) is .Some(.Ok(b)) && b.seq_num == 5, "second producer ack")?
 }
 
 priv fn read_live(stream: s2.S2Stream)

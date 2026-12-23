@@ -57,6 +57,11 @@ Live sessions are caller-driven: call `drive()` to advance network I/O and
 inspect the wrapped state machine for records or acknowledgments. Release the
 session handle when finished.
 
+For append sessions and producers, call `take_outcome(ticket)` to collect
+and release a settled ticket. It returns `None` while the ticket is pending
+or after it has been collected. Use `outcome(ticket)` for a non-consuming peek,
+or `take_submission(ticket)` to collect a canceled or rejected submission.
+
 ## Tests and conformance
 
 Clone [s2-specs](https://github.com/s2-streamstore/s2-specs) into

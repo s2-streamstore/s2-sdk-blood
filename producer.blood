@@ -17,7 +17,9 @@ pub struct Producer {
     priv config: s2.records.BatchingConfig,
     priv session: s2.append_session.AppendSession,
     priv context: s2.errors.Context,
-    priv entries: Vec<RecordEntry>,
+    priv entries: Map<u64, RecordEntry>,
+    priv batch_remaining: Map<u64, u64>,
+    priv next_ticket: u64 = 0,
     priv waiting: u64,
     priv lingering: Vec<u64>,
     priv deadline: Option<f64>,
@@ -30,7 +32,7 @@ pub struct Producer {
 pub fn Producer.new(batching: s2.records.BatchingConfig, config: s2.append_session.Config, context: s2.errors.Context) -> Producer fails { s2.errors.S2Error } {
     batching.validate_producer(config.max_unacked_bytes)?
     Producer { accumulator: s2.batching.BatchAccumulator.new(batching)?, config: batching.clone(),
-        session: s2.append_session.AppendSession.new(config, context)?, context: context.clone(), entries: [],
+        session: s2.append_session.AppendSession.new(config, context)?, context: context.clone(), entries: Map.new(), batch_remaining: Map.new(),
         waiting: 0, lingering: [], deadline: .None, next_seq: batching.match_seq_num, capacity: config.max_unacked_bytes,
         batch_capacity: config.max_unacked_batches }
 }
@@ -45,7 +47,9 @@ pub fn Producer.state(p: Producer) -> s2.append_session.State {
 }
 
 pub fn Producer.submission(p: Producer, id: u64) -> s2.append_session.Submission {
-    let entry = p.entries[id]
+    let .Some(entry) = p.entries.get_view(id) else {
+        return .Rejected(s2.errors.validation("inspect producer ticket", "unknown or collected ticket"))
+    }
     if entry.submission is .Waiting {
         let state = p.session.state()
         if !(state.status is .Open) { return .Rejected(s2.errors.S2Error.close_session(p.context, state.failure)) }
@@ -54,7 +58,7 @@ pub fn Producer.submission(p: Producer, id: u64) -> s2.append_session.Submission
 }
 
 pub fn Producer.outcome(p: Producer, id: u64) -> Option<Result<RecordAck, s2.errors.S2Error>> {
-    let entry = p.entries[id]
+    let .Some(entry) = p.entries.get_view(id) else { return .None }
     if !(entry.submission is .Accepted) { return .None }
     if entry.batch is .Some(batch) {
         if p.session.outcome(batch) is .Some(result) {
@@ -74,13 +78,34 @@ pub fn Producer.outcome(p: Producer, id: u64) -> Option<Result<RecordAck, s2.err
     .None
 }
 
+pub fn Producer.take_submission(mut p: Producer, id: u64) -> s2.append_session.Submission {
+    let status = p.submission(id)
+    if status is .Rejected(_) || status is .Canceled { let _ = p.entries.remove(id) }
+    status
+}
+
+pub fn Producer.take_outcome(mut p: Producer, id: u64) -> Option<Result<RecordAck, s2.errors.S2Error>> {
+    let outcome = p.outcome(id)
+    if outcome.is_none() { return .None }
+    if p.entries.remove(id) is .Some(entry) && entry.batch is .Some(batch) {
+        let remaining = p.batch_remaining.lookup(batch) ?? 0
+        if remaining == 1 {
+            let _ = p.batch_remaining.remove(batch)
+            let _ = p.session.take_outcome(batch)
+        } else if remaining > 1 {
+            p.batch_remaining.insert(batch, remaining - 1)
+        }
+    }
+    outcome
+}
+
 priv fn Producer.emit(mut p: Producer, now: f64) fails { s2.errors.S2Error } {
     let .Some(batch) = p.accumulator.take()? else { return }
     let id = p.session.submit(batch.clone(), now)
+    p.batch_remaining.insert(id, p.lingering.len())
     for i in 0..p.lingering.len() {
         let record = p.lingering[i]
-        p.entries[record].batch = .Some(id)
-        p.entries[record].offset = i
+        let _ = p.entries.modify(record, |mut entry| { entry.batch = .Some(id); entry.offset = i })
     }
     p.lingering.clear()
     p.deadline = .None
@@ -100,8 +125,7 @@ priv fn Producer.accept(mut p: Producer, id: u64, record: s2.records.AppendRecor
         let _ = p.accumulator.push(record)?
     }
     if p.next_seq is .Some(seq) { p.next_seq = .Some(seq + 1) }
-    p.entries[id].submission = .Accepted
-    p.entries[id].record = .None
+    let _ = p.entries.modify(id, |mut entry| { entry.submission = .Accepted; entry.record = .None })
     p.lingering.push(id)
     if p.lingering.len() == 1 { p.deadline = .Some(now + p.config.linger) }
     if p.accumulator.is_full() || p.config.linger == 0.0 { p.emit(now)? }
@@ -109,17 +133,17 @@ priv fn Producer.accept(mut p: Producer, id: u64, record: s2.records.AppendRecor
 }
 
 priv fn Producer.pump(mut p: Producer, now: f64) {
-    while p.waiting < p.entries.len() && p.session.state().status is .Open {
+    while p.waiting < p.next_ticket && p.session.state().status is .Open {
         let id = p.waiting
-        let .Some(record) = p.entries[id].record else { p.waiting += 1; continue }
+        let .Some(entry) = p.entries.get_view(id) else { p.waiting += 1; continue }
+        let .Some(record) = entry.record else { p.waiting += 1; continue }
         let r = record.clone()
         if r.metered_bytes() > p.capacity - p.state().unacked_bytes || p.session.state().unacked_batches == p.batch_capacity { break }
         match (try p.accept(id, r, now)) {
             .Ok(true) => (),
             .Ok(false) => break,
             .Err(error) => {
-                p.entries[id].record = .None
-                p.entries[id].submission = .Rejected(error.clone())
+                let _ = p.entries.modify(id, |mut entry| { entry.record = .None; entry.submission = .Rejected(error.clone()) })
             },
         }
         p.waiting += 1
@@ -127,7 +151,8 @@ priv fn Producer.pump(mut p: Producer, now: f64) {
 }
 
 pub fn Producer.submit(mut p: Producer, move record: s2.records.AppendRecord, now: f64) -> u64 {
-    let id = p.entries.len()
+    let id = p.next_ticket
+    p.next_ticket += 1
     let state = p.session.state()
     let validation = try p.config.validate_record(record)
     let submission = if !(state.status is .Open) {
@@ -138,15 +163,14 @@ pub fn Producer.submit(mut p: Producer, move record: s2.records.AppendRecord, no
         s2.append_session.Submission.Waiting
     }
     let pending: Option<s2.records.AppendRecord> = if submission is .Waiting { .Some(record) } else { .None }
-    p.entries.push(RecordEntry { record: pending, submission, batch: .None, offset: 0 })
+    p.entries.insert(id, RecordEntry { record: pending, submission, batch: .None, offset: 0 })
     p.pump(now)
     id
 }
 
 pub fn Producer.cancel_submit(mut p: Producer, id: u64, now: f64) -> bool {
     if !(p.submission(id) is .Waiting) { return false }
-    p.entries[id].record = .None
-    p.entries[id].submission = .Canceled
+    let _ = p.entries.modify(id, |mut entry| { entry.record = .None; entry.submission = .Canceled })
     p.pump(now)
     true
 }
@@ -172,7 +196,9 @@ priv fn Producer.clear_pending(mut p: Producer) {
     p.accumulator.clear()
     p.lingering.clear()
     p.deadline = .None
-    for id in p.waiting..p.entries.len() { p.entries[id].record = .None }
+    for id in p.waiting..p.next_ticket {
+        let _ = p.entries.modify(id, |mut entry| { entry.record = .None })
+    }
 }
 pub fn Producer.next_action(mut p: Producer, now: f64) -> Option<s2.append_session.Action> { p.session.next_action(now) }
 pub fn Producer.establish(mut p: Producer, now: f64) { p.session.establish(now) }

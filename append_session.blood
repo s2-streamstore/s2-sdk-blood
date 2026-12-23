@@ -42,7 +42,8 @@ pub struct AppendSession {
     priv config: Config,
     priv context: s2.errors.Context,
     priv state: State,
-    priv entries: Vec<Entry>,
+    priv entries: Map<u64, Entry>,
+    priv next_ticket: u64 = 0,
     priv oldest: u64,
     priv accepted: u64,
     priv acked: u64,
@@ -67,13 +68,29 @@ pub fn AppendSession.new(config: Config, context: s2.errors.Context) -> AppendSe
     s2.numbers.timeout(config.request_timeout, "request_timeout")?
     config.retry.validate()?
     let state = State { status: .Open, failure: .None, unacked_bytes: 0, unacked_batches: 0, unacked_records: 0, acked_batches: 0, acked_records: 0, last_ack: .None }
-    AppendSession { config: config.clone(), context: context.clone(), state, entries: [], oldest: 0, accepted: 0, acked: 0, active: false,
+    AppendSession { config: config.clone(), context: context.clone(), state, entries: Map.new(), oldest: 0, accepted: 0, acked: 0, active: false,
         connected: false, established: false, advised: false, progress: false, fresh: false, attempt: 1, next_open: 0.0, deadline: .None, idle_since: .None, advised_at: .None, actions: [] }
 }
 
 pub fn AppendSession.state(s: AppendSession) -> State { s.state.clone() }
-pub fn AppendSession.submission(s: AppendSession, id: u64) -> Submission { s.entries[id].submission.clone() }
-pub fn AppendSession.outcome(s: AppendSession, id: u64) -> Option<Result<s2.proto.AppendAck, s2.errors.S2Error>> { s.entries[id].outcome.clone() }
+pub fn AppendSession.submission(s: AppendSession, id: u64) -> Submission {
+    if s.entries.get_view(id) is .Some(entry) { return entry.submission.clone() }
+    .Rejected(s2.errors.validation("inspect append ticket", "unknown or collected ticket"))
+}
+pub fn AppendSession.outcome(s: AppendSession, id: u64) -> Option<Result<s2.proto.AppendAck, s2.errors.S2Error>> {
+    if s.entries.get_view(id) is .Some(entry) { return entry.outcome.clone() }
+    .None
+}
+pub fn AppendSession.take_submission(mut s: AppendSession, id: u64) -> Submission {
+    let status = s.submission(id)
+    if status is .Rejected(_) || status is .Canceled { let _ = s.entries.remove(id) }
+    status
+}
+pub fn AppendSession.take_outcome(mut s: AppendSession, id: u64) -> Option<Result<s2.proto.AppendAck, s2.errors.S2Error>> {
+    let outcome = s.outcome(id)
+    if outcome.is_some() { let _ = s.entries.remove(id) }
+    outcome
+}
 pub fn AppendSession.flush(s: AppendSession) -> u64 { s.accepted }
 pub fn AppendSession.flushed(s: AppendSession, cut: u64) -> Option<Result<(), s2.errors.S2Error>> {
     if cut <= s.acked { return .Some(.Ok(())) }
@@ -88,9 +105,10 @@ pub fn AppendSession.closed(s: AppendSession) -> Option<Result<(), s2.errors.S2E
 
 priv fn AppendSession.accept_waiters(mut s: AppendSession, now: f64) {
     if !(s.state.status is .Open) { return }
-    for i in s.oldest..s.entries.len() {
-        if !(s.entries[i].submission is .Waiting) { continue }
-        let .Some(batch) = s.entries[i].batch else { continue }
+    for i in s.oldest..s.next_ticket {
+        let .Some(entry) = s.entries.get_view(i) else { continue }
+        if !(entry.submission is .Waiting) { continue }
+        let .Some(batch) = entry.batch else { continue }
         let bytes = batch.metered_bytes()
         if s.state.unacked_batches == s.config.max_unacked_batches || bytes > s.config.max_unacked_bytes - s.state.unacked_bytes { break }
         if s.state.unacked_batches == 0 && s.established { s.deadline = .Some(now + s.config.request_timeout) }
@@ -99,27 +117,27 @@ priv fn AppendSession.accept_waiters(mut s: AppendSession, now: f64) {
         s.state.unacked_records += batch.records().len
         s.state.unacked_bytes += bytes
         s.accepted += 1
-        s.entries[i].order = s.accepted
-        s.entries[i].submission = .Accepted
+        let order = s.accepted
+        let _ = s.entries.modify(i, |mut entry| { entry.order = order; entry.submission = .Accepted })
     }
 }
 
 pub fn AppendSession.submit(mut s: AppendSession, move batch: s2.records.AppendBatch, now: f64) -> u64 {
-    let id = s.entries.len()
+    let id = s.next_ticket
+    s.next_ticket += 1
     if s.state.status is .Open {
-        s.entries.push(Entry { batch: .Some(batch), submission: .Waiting, outcome: .None, sent: false, uncertain: false, order: 0 })
+        s.entries.insert(id, Entry { batch: .Some(batch), submission: .Waiting, outcome: .None, sent: false, uncertain: false, order: 0 })
         s.accept_waiters(now)
     } else {
         let error = s2.errors.S2Error.close_session(s.context, s.state.failure)
-        s.entries.push(Entry { batch: .None, submission: .Rejected(error), outcome: .None, sent: false, uncertain: false, order: 0 })
+        s.entries.insert(id, Entry { batch: .None, submission: .Rejected(error), outcome: .None, sent: false, uncertain: false, order: 0 })
     }
     id
 }
 
 pub fn AppendSession.cancel_submit(mut s: AppendSession, id: u64, now: f64) -> bool {
-    if !(s.entries[id].submission is .Waiting) { return false }
-    s.entries[id].submission = .Canceled
-    s.entries[id].batch = .None
+    if !(s.submission(id) is .Waiting) { return false }
+    let _ = s.entries.modify(id, |mut entry| { entry.submission = .Canceled; entry.batch = .None })
     s.accept_waiters(now)
     true
 }
@@ -135,10 +153,10 @@ priv fn AppendSession.end_attempt(mut s: AppendSession) {
 }
 
 priv fn AppendSession.reject_waiters(mut s: AppendSession) {
-    for i in s.oldest..s.entries.len() {
-        if s.entries[i].submission is .Waiting {
-            s.entries[i].submission = .Rejected(s2.errors.S2Error.close_session(s.context, s.state.failure))
-            s.entries[i].batch = .None
+    let rejection = s2.errors.S2Error.close_session(s.context, s.state.failure)
+    for i in s.oldest..s.next_ticket {
+        if s.entries.get_view(i) is .Some(entry) && entry.submission is .Waiting {
+            let _ = s.entries.modify(i, |mut entry| { entry.submission = .Rejected(rejection.clone()); entry.batch = .None })
         }
     }
 }
@@ -155,24 +173,26 @@ pub fn AppendSession.close(mut s: AppendSession) {
 
 priv fn AppendSession.fail_session(mut s: AppendSession, error: s2.errors.S2Error) {
     let any_uncertain = false
-    for i in s.oldest..s.entries.len() {
-        if s.entries[i].batch.is_some() && s.entries[i].uncertain { any_uncertain = true }
+    for i in s.oldest..s.next_ticket {
+        if s.entries.get_view(i) is .Some(entry) && entry.batch.is_some() && entry.uncertain { any_uncertain = true }
     }
     let failure = error.finish_append(any_uncertain)
     s.state.failure = .Some(failure.clone())
     s.state.status = .Failed
+    let definite = error.has_no_side_effects()
     let first = true
-    for i in s.oldest..s.entries.len() {
-        if s.entries[i].batch.is_none() || !(s.entries[i].submission is .Accepted) { continue }
-        let outcome = if s.entries[i].uncertain || (s.entries[i].sent && !error.has_no_side_effects()) {
-            error.finish_append(s.entries[i].uncertain)
-        } else if first && error.has_no_side_effects() {
-            error.clone()
+    for i in s.oldest..s.next_ticket {
+        let .Some(entry) = s.entries.get_view(i) else { continue }
+        if entry.batch.is_none() || !(entry.submission is .Accepted) { continue }
+        let outcome = if entry.uncertain || (entry.sent && !definite) || (first && definite) {
+            error.finish_append(entry.uncertain)
         } else {
             s2.errors.S2Error.close_session(s.context, .Some(failure.clone()))
         }
-        s.entries[i].outcome = .Some(.Err(outcome))
-        s.entries[i].batch = .None
+        let .Some(owned) = s.entries.remove(i) else { continue }
+        owned.outcome = .Some(.Err(outcome))
+        owned.batch = .None
+        s.entries.insert(i, move owned)
         first = false
     }
     s.reject_waiters()
@@ -198,8 +218,8 @@ pub fn AppendSession.abort_pending(mut s: AppendSession, externally_pending: boo
 }
 
 priv fn AppendSession.has_sent(s: AppendSession) -> bool {
-    for i in s.oldest..s.entries.len() {
-        if s.entries[i].batch.is_some() && s.entries[i].sent { return true }
+    for i in s.oldest..s.next_ticket {
+        if s.entries.get_view(i) is .Some(entry) && entry.batch.is_some() && entry.sent { return true }
     }
     false
 }
@@ -224,10 +244,10 @@ pub fn AppendSession.attempt_error(mut s: AppendSession, error: s2.errors.S2Erro
         s.next_open = now + s.config.retry.delay_seconds(s.attempt - 1, jitter, retry_after_ms)
         s.attempt += 1
     }
-    for i in s.oldest..s.entries.len() {
-        if s.entries[i].batch.is_some() && s.entries[i].sent {
-            s.entries[i].uncertain = s.entries[i].uncertain || !error.has_no_side_effects()
-            s.entries[i].sent = false
+    let uncertain = !error.has_no_side_effects()
+    for i in s.oldest..s.next_ticket {
+        if s.entries.get_view(i) is .Some(entry) && entry.batch.is_some() && entry.sent {
+            let _ = s.entries.modify(i, |mut entry| { entry.uncertain = entry.uncertain || uncertain; entry.sent = false })
         }
     }
     s.end_attempt()
@@ -256,10 +276,10 @@ pub fn AppendSession.connected(mut s: AppendSession, now: f64) {
 
 pub fn AppendSession.ack(mut s: AppendSession, ack: s2.proto.AppendAck, reconnect_advised: bool, now: f64) {
     if !s.active { return }
-    let id = s.entries.len()
+    let id = s.next_ticket
     let expected: Option<s2.acks.BatchExpectation> = .None
-    for i in s.oldest..s.entries.len() {
-        if s.entries[i].sent && s.entries[i].batch is .Some(batch) {
+    for i in s.oldest..s.next_ticket {
+        if s.entries.get_view(i) is .Some(entry) && entry.sent && entry.batch is .Some(batch) {
             id = i
             expected = .Some(s2.acks.BatchExpectation.from_batch(batch))
             break
@@ -276,16 +296,16 @@ pub fn AppendSession.ack(mut s: AppendSession, ack: s2.proto.AppendAck, reconnec
             s.actions.push(.HalfClose)
         }
     }
-    let .Some(batch) = s.entries[id].batch else { return }
+    let .Some(entry) = s.entries.get_view(id) else { return }
+    let .Some(batch) = entry.batch else { return }
     s.state.unacked_bytes -= batch.metered_bytes()
     s.state.unacked_records -= batch.records().len
     s.state.acked_records += batch.records().len
     s.state.unacked_batches -= 1
     s.state.acked_batches += 1
     s.state.last_ack = .Some(ack.clone())
-    s.entries[id].outcome = .Some(.Ok(ack.clone()))
-    s.entries[id].batch = .None
-    s.acked = s.entries[id].order
+    s.acked = entry.order
+    let _ = s.entries.modify(id, |mut entry| { entry.outcome = .Some(.Ok(ack.clone())); entry.batch = .None })
     s.oldest = id + 1
     s.progress = true
     s.attempt = 1
@@ -333,10 +353,11 @@ pub fn AppendSession.next_action(mut s: AppendSession, now: f64) -> Option<Actio
         return .Some(action)
     }
     if s.established && !s.advised {
-        for i in s.oldest..s.entries.len() {
-            if !s.entries[i].sent && s.entries[i].submission is .Accepted && s.entries[i].batch is .Some(batch) {
-                s.entries[i].sent = true
-                return .Some(.Send(batch.clone()))
+        for i in s.oldest..s.next_ticket {
+            if s.entries.get_view(i) is .Some(entry) && !entry.sent && entry.submission is .Accepted && entry.batch is .Some(batch) {
+                let action = Action.Send(batch.clone())
+                let _ = s.entries.modify(i, |mut entry| { entry.sent = true })
+                return .Some(action)
             }
         }
     }
