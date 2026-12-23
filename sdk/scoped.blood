@@ -118,6 +118,13 @@ pub fn ScopedProducer.flush(writer: ScopedProducer)
     }
 }
 
+priv fn ScopedProducer.abort(writer: ScopedProducer, mut wire: s2.transport.SessionWire)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    writer.inner.with { mut p => p.abort() }
+    wire.discard()
+}
+
 priv fn ScopedProducer.run(writer: ScopedProducer, transport: std.sync.Mutex<s2.transport.SessionWire>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
@@ -130,9 +137,13 @@ priv fn ScopedProducer.run(writer: ScopedProducer, transport: std.sync.Mutex<s2.
                 p.advance(now, jitter()) catch { error => p.fail_session(error) }
                 (p.closed().is_some(), p.next_action(now), p.wake_at())
             }
+            // Selection and I/O are separate. Shutdown may have settled the
+            // ticket since selection, or while send was buffering the frame.
+            if writer.stopping() { writer.abort(mut wire); return }
             if closed { wire.reset(); return }
             if action is .Some(next) {
                 let result = try apply_append(mut wire, next)
+                if writer.stopping() { writer.abort(mut wire); return }
                 if result is .Err(error) {
                     wire.reset()
                     writer.inner.with { mut p => p.attempt_error(error, s2.transport.now_seconds(), jitter(), .None) }
@@ -147,12 +158,13 @@ priv fn ScopedProducer.run(writer: ScopedProducer, transport: std.sync.Mutex<s2.
                 continue
             }
             let event = wire.poll(5, wake)
+            if writer.stopping() { writer.abort(mut wire); return }
             if !(event is .Pending) {
                 let reset = writer.inner.with { mut p =>
                     if writer.stopping() { p.abort(); true }
                     else { producer_event(mut p, wire, event, s2.transport.now_seconds()) }
                 }
-                if reset { wire.reset() }
+                if reset { wire.discard() }
             }
         }
     }

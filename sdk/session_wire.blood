@@ -43,6 +43,14 @@ pub fn SessionWire.release(move w: SessionWire) needs { std.sys.Net, std.sys.Pol
     std.sync.Shared.release_atomic(move flag)
 }
 
+/// Drop buffered output without flushing a cancelled append.
+pub fn SessionWire.discard(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move w.socket.take() {
+        .Some(socket) => http.H2Socket.close(move socket),
+        .None => (),
+    }
+}
+
 pub fn SessionWire.reset(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let socket = w.socket.take()
     match move socket {
