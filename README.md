@@ -107,8 +107,8 @@ Then, from the SDK checkout, run:
 ```sh
 blood pkg fetch
 export S2_LITE_URL=http://127.0.0.1:18081
-blood run s2.examples.quickstart.main
-blood run s2.examples.streaming.main
+blood run examples.quickstart.main
+blood run examples.streaming.main
 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 ```
 

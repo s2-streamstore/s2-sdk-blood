@@ -1,4 +1,4 @@
-namespace s2.examples.quickstart
+namespace examples.quickstart
 
 priv fn append_and_read(stream: s2.S2Stream)
     needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio }

@@ -69,5 +69,5 @@ jobs:
           trap cleanup EXIT
           curl -fsS --retry 30 --retry-connrefused --retry-delay 1 "$S2_LITE_URL/health"
           blood test --show-output
-          blood run s2.examples.quickstart.main
-          blood run s2.examples.streaming.main
+          blood run examples.quickstart.main
+          blood run examples.streaming.main
