@@ -10,14 +10,27 @@ HTTP/2 and codecs for the `s2.v1` protobuf messages.
 ## Quick start with S2 Lite
 
 Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
-and [start S2 Lite](#run-the-examples-against-s2-lite). From a new directory,
-download the starter from the [latest release](https://github.com/s2-streamstore/s2-sdk-blood/releases/latest).
+and start [S2 Lite](https://github.com/s2-streamstore/s2#quickstart) with the S2 CLI:
+
+```sh
+s2 lite --port 8080
+```
+
+In a second terminal, copy the exports printed by Lite:
+
+```sh
+export S2_ACCOUNT_ENDPOINT=http://localhost:8080
+export S2_BASIN_ENDPOINT=http://localhost:8080
+export S2_ACCESS_TOKEN=ignored
+```
+
+From a new directory, download the starter from the [latest release](https://github.com/s2-streamstore/s2-sdk-blood/releases/latest):
 
 ```sh
 curl -fsSLO https://github.com/s2-streamstore/s2-sdk-blood/releases/latest/download/hello-s2.tar.gz
 tar -xzf hello-s2.tar.gz
 blood pkg fetch
-S2_LITE_URL=http://127.0.0.1:18081 blood run
+blood run
 ```
 
 Expect `Read hello at sequence number 0`. The app creates and deletes its own
@@ -141,18 +154,11 @@ HTTP stub, and append/read sessions over loopback HTTP/2.
 
 ## Run the examples against S2 Lite
 
-Build and start the server from an [S2 checkout](https://github.com/s2-streamstore/s2):
-
-```sh
-cargo build --locked -p s2-lite
-target/debug/server --bind-address 127.0.0.1 --port 18081 --no-dashboard
-```
-
-Then, from the SDK checkout, run:
+Start Lite and set the [standard S2 environment variables](#quick-start-with-s2-lite).
+From the SDK checkout, run:
 
 ```sh
 blood pkg fetch
-export S2_LITE_URL=http://127.0.0.1:18081
 blood run examples.quickstart.main
 blood run examples.streaming.main
 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
@@ -162,11 +168,12 @@ The [unary example](examples/quickstart.blood) appends a record and reads it
 back by sequence number. The [streaming example](examples/streaming.blood)
 flushes a producer, checks the acknowledgments, and reads both records through
 an HTTP/2 session until it catches up. Each example creates and deletes a
-temporary basin and stream. Neither needs an S2 access token.
+temporary basin and stream. Both use `S2Client.from_env()`.
 
 The live test creates and deletes a temporary basin and stream. It covers
 management, unary appends and reads, and HTTP/2 append, producer, and read
-sessions. Without `S2_LITE_URL`, it does not open a connection.
+sessions. It runs when `S2_ACCOUNT_ENDPOINT` is set and `S2_ACCESS_TOKEN` is
+`ignored`, the placeholder Lite prints at startup.
 
 ## Cutting a release
 

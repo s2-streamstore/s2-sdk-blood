@@ -93,11 +93,11 @@ priv fn read_live(stream: s2.S2Stream)
     fail s2.errors.validation("s2-lite integration", "read session timed out")
 }
 
-priv fn exercise(url: str)
-    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+priv fn exercise()
+    needs { std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { s2.errors.S2Error }
 {
-    let client = s2.S2Client.new("lite-test", s2.endpoints.Endpoints.new(url, url)?)?
+    let client = s2.S2Client.from_env()?
     defer {
         client.close()
         s2.S2Client.release(move client)
@@ -190,25 +190,25 @@ priv fn follow_after_catch_up(stream: s2.S2Stream)
     require((try producer.wait(ticket)).is_err(), "duplicate producer wait")?
 }
 
-priv fn run_if_configured(url: Option<str>) -> bool
-    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+priv fn run_if_configured(configured: bool) -> bool
+    needs { std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { s2.errors.S2Error }
 {
-    let .Some(origin) = url else { return false }
-    exercise(origin)?
+    if !configured { return false }
+    exercise()?
     true
 }
 
 test "live s2-lite management, unary operations and HTTP/2 sessions" {
-    provide { std.sys.Host, http.LiteralLookup,
+    provide { std.sys.Host, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) }
     {
-        let url = std.sys.Env.var("S2_LITE_URL")
-        let ran = run_if_configured(url) catch { error => {
+        let configured = std.sys.Env.var("S2_ACCOUNT_ENDPOINT").is_some() && std.sys.Env.var("S2_ACCESS_TOKEN") == .Some("ignored")
+        let ran = run_if_configured(configured) catch { error => {
             std.sys.Stdio.write_out("${error.message()}\n") ?? ()
             fail error
         } }
-        assert ran == url.is_some()
+        assert ran == configured
         if ran { std.sys.Stdio.write_out("s2-lite live integration exercised\n")? }
     }
 }
