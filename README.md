@@ -39,20 +39,19 @@ export S2_BASIN_ENDPOINT=http://localhost:8080
 export S2_ACCESS_TOKEN=ignored
 ```
 
-Run the quickstart from the repository:
+Download the [released starter](https://github.com/s2-streamstore/s2-sdk-blood/releases/latest)
+in a new directory:
 
 ```sh
-git clone https://github.com/s2-streamstore/s2-sdk-blood.git
-cd s2-sdk-blood
+curl -fsSLO https://github.com/s2-streamstore/s2-sdk-blood/releases/latest/download/hello-s2.tar.gz
+tar -xzf hello-s2.tar.gz
 blood pkg fetch
-blood run examples.quickstart.main
+blood run
 ```
 
 Expect `Read hello at sequence number 0`. The app creates and deletes its own
-basin and stream. For a standalone app, download `hello-s2.tar.gz` from the
-[latest release](https://github.com/s2-streamstore/s2-sdk-blood/releases/latest)
-and follow that release's instructions. See the [upgrade notes](CHANGELOG.md#upgrading-from-010)
-for the configuration change since v0.1.0.
+basin and stream. You can also [run the examples from a checkout](#run-the-examples-against-s2-lite).
+If you're upgrading from v0.1.0, see the [upgrade notes](CHANGELOG.md#upgrading-from-010).
 
 ## Add S2 to an existing app
 

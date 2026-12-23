@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.2.0](https://github.com/s2-streamstore/s2-sdk-blood/releases/tag/v0.2.0) (2026-12-23)
 
 - Append one record with `S2Stream.append_record()` and use the returned stream position to start a read with `Query.from_seq_num()`.
 - Submit records and collect acknowledgments with the blocking producer and append session helpers. Read records or batches with `.UntilCaughtUp`, then follow new writes on the same session.
