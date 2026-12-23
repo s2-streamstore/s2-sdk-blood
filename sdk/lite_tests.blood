@@ -177,6 +177,11 @@ priv fn exercise()
         let _ = writer.submit(record("wrong fence")?)?
     }
     require(rejected.is_err(), "drain failure lost")?
+    let both = try stream.with_producer(.{ linger: 10.0, fencing_token: .Some("wrong") }) { writer =>
+        let _ = writer.submit(record("wrong fence")?)?
+        require(false, "callback failed")?
+    }
+    require(both is .Err(error) && error.message() == "s2-lite integration: callback failed", "drain masked callback")?
     scope {
         let token = std.tasks.scope_token()
         let cancelled = try stream.with_producer(.{ linger: 10.0 }) { writer =>
