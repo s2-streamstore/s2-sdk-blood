@@ -141,7 +141,7 @@ pub fn ClientConfig.with_settings(token: str, endpoints: Endpoints, settings: s2
         }
     }
     settings.validate()?
-    ClientConfig { token: token.clone(), endpoints: endpoints.clone(), settings: settings.clone() }
+    ClientConfig { token: token.clone(), endpoints: endpoints.clone(), settings }
 }
 
 pub fn ClientConfig.resolve_env(token: Option<str>, account: Option<str>, basin: Option<str>) -> ClientConfig fails { s2.errors.S2Error } {
@@ -159,4 +159,4 @@ pub fn ClientConfig.from_env() -> ClientConfig needs { std.sys.Env } fails { s2.
 }
 
 pub fn ClientConfig.authorization(config: ClientConfig) -> str { "Bearer ${config.token}" }
-pub fn ClientConfig.settings(config: ClientConfig) -> s2.retry.ClientSettings { config.settings.clone() }
+pub fn ClientConfig.settings(config: ClientConfig) -> s2.retry.ClientSettings { config.settings }

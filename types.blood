@@ -90,7 +90,7 @@ pub struct CreateStreamRequest {
     pub stream: str,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct DeleteOnEmptyConfig {
     pub min_age_secs: Option<u64> = .None,
 }
@@ -164,13 +164,13 @@ pub struct AwsPrivateNetPolicy {
     pub vpce_ids: Vec<str>,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct ReadWritePermissions {
     pub read: Option<bool> = .None,
     pub write: Option<bool> = .None,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct PermittedOperationGroups {
     pub account: Option<ReadWritePermissions> = .None,
     pub basin: Option<ReadWritePermissions> = .None,
@@ -250,11 +250,11 @@ pub struct LocationInfo {
     pub storage_classes: Option<Vec<str>> = .None,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct InfiniteRetention {
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct TailResponse {
     pub tail: s2.StreamPosition,
 }
@@ -480,6 +480,7 @@ impl std.Json for ProvisionResult {
     }
 }
 
+@derive(Copy)
 pub enum AccountMetricSet { ActiveBasins, AccountOps, EstimatedBillableUsage, TokenActivity }
 
 pub fn AccountMetricSet.wire(set: AccountMetricSet) -> str {
@@ -491,6 +492,7 @@ pub fn AccountMetricSet.wire(set: AccountMetricSet) -> str {
     }
 }
 
+@derive(Copy)
 pub enum BasinMetricSet { Storage, AppendOps, ReadOps, ReadThroughput, AppendThroughput, BasinOps }
 
 pub fn BasinMetricSet.wire(set: BasinMetricSet) -> str {
@@ -504,6 +506,7 @@ pub fn BasinMetricSet.wire(set: BasinMetricSet) -> str {
     }
 }
 
+@derive(Copy)
 pub enum StreamMetricSet { Storage }
 
 pub fn StreamMetricSet.wire(set: StreamMetricSet) -> str {

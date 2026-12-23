@@ -56,6 +56,7 @@ test "validated append batches convert to wire messages and ack expectations" {
     let record = s2.records.AppendRecord.new([255u8], [s2.records.Header { name: [97u8], value: [1u8] }], .Some(0))?
     let batch = s2.records.AppendBatch.new([record], .Some(42), .Some(""))?
     let input = s2.proto.AppendInput.from_batch(batch)
+    assert std.bytes.eq(s2.proto.encode_append_batch(batch), s2.proto.encode_append_input(input))
     assert std.enc.hex_str(s2.proto.encode_append_input(input)) == "0a0d080012060a01611201011a01ff102a1a00"
     let expected = s2.acks.BatchExpectation.from_batch(batch)
     assert expected.record_count == 1 && expected.match_seq_num == Option<u64>.Some(42)

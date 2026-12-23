@@ -25,14 +25,11 @@ pub struct ReadBatch {
 }
 
 pub fn AppendInput.from_batch(batch: s2.records.AppendBatch) -> AppendInput {
-    let records: Vec<AppendRecord> = []
-    for record in batch.records() {
-        let headers: Vec<s2.records.Header> = []
-        for header in record.headers() { headers.push(header.clone()) }
-        let body = std.bytes.Bytes.with_capacity(record.body().len)
-        body.push_bytes(record.body())
-        records.push(AppendRecord { timestamp: record.timestamp(), headers, body: std.bytes.Bytes.into_vec(move body) })
-    }
+    let records = [AppendRecord {
+        timestamp: record.timestamp(),
+        headers: [header.clone() for header in record.headers()],
+        body: record.body().to_vec(),
+    } for record in batch.records()]
     AppendInput { records, match_seq_num: batch.match_seq_num(), fencing_token: batch.fencing_token() }
 }
 
@@ -95,18 +92,18 @@ priv fn read_header(move r: proto.Reader, data: [u8]) -> s2.records.Header fails
 
 pub fn encode_append_record(msg: AppendRecord) -> Vec<u8> {
     let w = proto.Writer.new()
-    write_append_record(mut w, msg)
+    write_append_record(mut w, msg.timestamp, msg.headers, msg.body)
     w.finish()
 }
 
-priv fn write_append_record(mut w: proto.Writer, msg: AppendRecord) {
-    if msg.timestamp is .Some(value) { w.present_uint64(1, value) }
-    for value in msg.headers {
+priv fn write_append_record(mut w: proto.Writer, timestamp: Option<u64>, headers: [s2.records.Header], body: [u8]) {
+    if timestamp is .Some(value) { w.present_uint64(1, value) }
+    for value in headers {
         let at = w.begin_message(2)
         write_header(mut w, value)
         w.end_message(2, at)
     }
-    w.bytes(3, msg.body)
+    w.bytes(3, body)
 }
 
 pub fn decode_append_record(data: [u8]) -> AppendRecord fails { proto.Error } {
@@ -129,18 +126,30 @@ priv fn read_append_record(move r: proto.Reader, data: [u8]) -> AppendRecord fai
 
 pub fn encode_append_input(msg: AppendInput) -> Vec<u8> {
     let w = proto.Writer.new()
-    write_append_input(mut w, msg)
+    for record in msg.records {
+        let at = w.begin_message(1)
+        write_append_record(mut w, record.timestamp, record.headers, record.body)
+        w.end_message(1, at)
+    }
+    write_conditions(mut w, msg.match_seq_num, msg.fencing_token)
     w.finish()
 }
 
-priv fn write_append_input(mut w: proto.Writer, msg: AppendInput) {
-    for value in msg.records {
+/// Encode directly from the validated records without building an owned AppendInput.
+pub fn encode_append_batch(batch: s2.records.AppendBatch) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for record in batch.records() {
         let at = w.begin_message(1)
-        write_append_record(mut w, value)
+        write_append_record(mut w, record.timestamp(), record.headers(), record.body())
         w.end_message(1, at)
     }
-    if msg.match_seq_num is .Some(value) { w.present_uint64(2, value) }
-    if msg.fencing_token is .Some(value) { w.present_string(3, value) }
+    write_conditions(mut w, batch.match_seq_num(), batch.fencing_token())
+    w.finish()
+}
+
+priv fn write_conditions(mut w: proto.Writer, match_seq_num: Option<u64>, fencing_token: Option<str>) {
+    if match_seq_num is .Some(value) { w.present_uint64(2, value) }
+    if fencing_token is .Some(value) { w.present_string(3, value) }
 }
 
 pub fn decode_append_input(data: [u8]) -> AppendInput fails { proto.Error } {

@@ -281,7 +281,7 @@ test "append_state.json" {
                 linger: 60.0,
             }
             let producing = case_.field("mode")?.as_str()? == "producer"
-            let producer_config = if producing { config.clone() } else { s2.append_session.Config {} }
+            let producer_config = if producing { config } else { s2.append_session.Config {} }
             let d = Driver { producer: s2.producer.Producer.new(batching, producer_config, context)?, session: s2.append_session.AppendSession.new(config, context)?,
                 producing, ids: [], tickets: [], waits: [], cuts: [], reset: false, established: false }
             let steps = case_.field("steps")?

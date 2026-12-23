@@ -1,5 +1,6 @@
 namespace s2.batching
 
+@derive(Copy)
 pub enum Push { Added, Full }
 
 pub struct BatchAccumulator {
@@ -42,9 +43,10 @@ pub fn BatchAccumulator.push(mut acc: BatchAccumulator, record: s2.records.Appen
 pub fn BatchAccumulator.take(mut acc: BatchAccumulator) -> Option<s2.records.AppendBatch> fails { s2.errors.S2Error } {
     let count = acc.count()
     if count == 0 { return .None }
-    let batch = s2.records.AppendBatch.new(acc.records.clone(), acc.next_seq_num, acc.config.fencing_token)?
+    let records = std.mem.take(mut acc.records)
+    acc.bytes = 0
+    let batch = s2.records.AppendBatch.new(move records, acc.next_seq_num, acc.config.fencing_token)?
     if acc.next_seq_num is .Some(seq) { acc.next_seq_num = .Some(seq + count) }
-    acc.clear()
     .Some(batch)
 }
 
@@ -136,10 +138,8 @@ pub fn Batcher.offer(mut batcher: Batcher, input: Input, now: f64) -> bool fails
 pub fn Batcher.request(mut batcher: Batcher, now: f64) fails { s2.errors.S2Error } {
     batcher.paused = false
     if batcher.failure is .Some(error) { fail error.clone() }
-    if batcher.ready.is_none() && batcher.held is .Some(record) {
-        let next = record.clone()
-        batcher.held = .None
-        let _ = batcher.offer(.Record(next), now)?
+    if batcher.ready.is_none() && batcher.held.take() is .Some(record) {
+        let _ = batcher.offer(.Record(record), now)?
         if batcher.failure is .Some(error) { fail error.clone() }
     }
 }
@@ -147,8 +147,7 @@ pub fn Batcher.request(mut batcher: Batcher, now: f64) fails { s2.errors.S2Error
 pub fn Batcher.next(mut batcher: Batcher, now: f64) -> Option<s2.records.AppendBatch> fails { s2.errors.S2Error } {
     batcher.request(now)?
     batcher.advance(now)?
-    let result = batcher.ready.clone()
-    batcher.ready = .None
+    let result = batcher.ready.take()
     if result.is_some() { batcher.paused = true }
     result
 }

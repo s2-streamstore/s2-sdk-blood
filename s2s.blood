@@ -49,7 +49,7 @@ pub struct Decoder {
 }
 
 pub fn Decoder.new(context: s2.errors.Context, compression: s2.retry.Compression) -> Decoder {
-    Decoder { context: context.clone(), compression: compression.clone(), pending: std.bytes.Bytes.new(), length: 0, end: .None }
+    Decoder { context: context.clone(), compression, pending: std.bytes.Bytes.new(), length: 0, end: .None }
 }
 
 pub fn Decoder.ending(decoder: Decoder) -> Option<End> { decoder.end.clone() }
@@ -71,11 +71,7 @@ priv fn protocol(context: s2.errors.Context, message: str) -> s2.errors.S2Error 
 
 priv fn decompress(context: s2.errors.Context, compression: s2.retry.Compression, flags: u8, payload: [u8]) -> Vec<u8> fails { s2.errors.S2Error } {
     match (flags & 96, compression) {
-        (0, _) => {
-            let out = std.bytes.Bytes.with_capacity(payload.len)
-            out.push_bytes(payload)
-            std.bytes.Bytes.into_vec(move out)
-        },
+        (0, _) => payload.to_vec(),
         (32, .Zstd) => std.compress.zstd.decompress(payload, MAX_PAYLOAD_BYTES) catch {
             _ => fail protocol(context, "invalid or oversized zstd s2s payload")
         },
@@ -118,11 +114,11 @@ pub fn Decoder.next(mut decoder: Decoder, input: [u8], mut offset: u64) -> Optio
             decoder.end = .Some(.Error(terminal(decoder.context, payload)))
         } else {
             let result = try decompress(decoder.context, decoder.compression, flags, payload)
-            match result {
+            match move result {
                 .Ok(decoded) => {
                     decoder.pending.clear()
                     decoder.length = 0
-                    return .Some(Message { payload: decoded.clone(), reconnect_advised: (flags & 16) != 0 })
+                    return .Some(Message { payload: decoded, reconnect_advised: (flags & 16) != 0 })
                 },
                 .Err(error) => decoder.end = .Some(.Error(error)),
             }
@@ -136,6 +132,6 @@ pub fn Decoder.next(mut decoder: Decoder, input: [u8], mut offset: u64) -> Optio
 pub fn Decoder.push(mut decoder: Decoder, input: [u8]) -> Vec<Message> {
     let messages: Vec<Message> = []
     let offset: u64 = 0
-    while decoder.next(input, mut offset) is .Some(message) { messages.push(message.clone()) }
+    while decoder.next(input, mut offset) is .Some(message) { messages.push(move message) }
     messages
 }

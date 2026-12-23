@@ -1,5 +1,6 @@
 namespace s2.acks
 
+@derive(Copy)
 pub struct BatchExpectation {
     pub record_count: u64,
     pub match_seq_num: Option<u64> = .None,

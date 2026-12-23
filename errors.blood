@@ -95,6 +95,7 @@ pub fn S2Error.finish_append(error: S2Error, earlier_indefinite_attempt: bool) -
     }
 }
 
+@derive(Copy)
 pub struct CodeSemantics {
     pub status: u16,
     pub retryable: bool,
