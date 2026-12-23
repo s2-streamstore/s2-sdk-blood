@@ -1,5 +1,6 @@
 namespace s2.core_tests
 
+// spec: r1 E4, E5a, E5b, E5c, E6, E7
 test "HTTP error context and wrappers preserve their own classification" {
     let context = s2.errors.Context { operation: "append", basin: .Some("my-basin"), stream: .Some("events"), attempts: 2 }
     let error = s2.errors.from_http_response(context, 409, std.bytes.of_str(r#"{"code":"transaction_conflict","message":"conflict"}"#))
@@ -22,6 +23,7 @@ test "HTTP error context and wrappers preserve their own classification" {
     assert clean.finish_append(true).kind() == "SessionClosedError"
 }
 
+// spec: r1 E2, E3
 test "invalid response text and terminal status" {
     let context = s2.errors.Context { operation: "append" }
     let error = s2.errors.from_http_response(context, 502, [255u8])
@@ -30,6 +32,7 @@ test "invalid response text and terminal status" {
     assert s2.errors.from_terminal_status(context, 200, []).kind() == "ProtocolError"
 }
 
+// spec: r1 C2, T1, T2c, T3
 test "retry requires a transient error, a safe operation, and remaining budget" {
     let config = s2.retry.RetryConfig {}
     let context = s2.errors.Context { operation: "append" }
@@ -46,6 +49,7 @@ test "retry requires a transient error, a safe operation, and remaining budget" 
     assert (try s2.retry.RetryConfig { min_base_delay: 1.0, max_base_delay: 0.0 }.validate()).is_err()
 }
 
+// spec: r1 D4
 test "date-time parsing rejects invalid calendar dates" {
     assert s2.dates.parse_datetime("2024-04-30T12:00:00Z")?.ns == 1_714_478_400_000_000_000
     assert (try s2.dates.parse_datetime("2024-04-31T12:00:00Z")).is_err()

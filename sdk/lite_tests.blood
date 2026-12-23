@@ -280,7 +280,7 @@ priv fn drain_short_scopes(stream: s2.S2Stream)
     require(stream.check_tail()?.seq_num == start + count, "short producer scope lost a record")?
 }
 
-// spec: A4, R6a, R8. Switch views, catch up twice and resume on the same session.
+// spec: r1 A4, R6a, R8. Switch views, catch up twice and resume on the same session.
 priv fn follow_after_catch_up(stream: s2.S2Stream)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -342,6 +342,7 @@ priv fn run_if_configured(configured: bool) -> bool
     true
 }
 
+// spec: r1 D1, E2a, M1, M4, R3, R4
 test "live s2-lite management, unary operations and HTTP/2 sessions" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) }
@@ -356,6 +357,7 @@ test "live s2-lite management, unary operations and HTTP/2 sessions" {
     }
 }
 
+// spec: r1 A3
 test "inline producer fork fails before calling the body" {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Host, http.DnsLookup } {
         let client = s2.S2Client.new("ignored")?

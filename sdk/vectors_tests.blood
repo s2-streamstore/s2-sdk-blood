@@ -175,6 +175,7 @@ test "dates.json" {
                 passed += 1
             } else {
                 skipped += 1
+                std.sys.Stdio.write_out("skip dates.json #${passed + skipped} D4 $name ($seconds s + $millis ms) — outside signed 64-bit nanoseconds\n")?
             }
         }
         std.sys.Stdio.write_out("dates.json: $passed passed, $skipped skipped (outside Blood Timestamp range)\n")?
@@ -262,12 +263,14 @@ test "numbers.json" {
         let skipped: u64 = 0
         while cases.next_elem()? is .Some(v) {
             let field = v.field("field")?.as_str()?
+            let rule = v.field("rule")?.as_str()?
             let expect = v.field("expect")?
             let ok = false
             if v.opt_str("value")? is .Some(text) {
                 let .Some(n) = unsigned(text) else {
                     assert expect.as_str()? == "ValidationError"
                     skipped += 1
+                    std.sys.Stdio.write_out("skip numbers.json #${passed + skipped} $rule $field=$text — cannot construct a u64 input\n")?
                     continue
                 }
                 ok = (try numeric_options(field, n)).is_ok()
@@ -277,11 +280,13 @@ test "numbers.json" {
                     let .Some(ms) = unsigned(text) else {
                         assert expect.as_str()? == "ValidationError"
                         skipped += 1
+                        std.sys.Stdio.write_out("skip numbers.json #${passed + skipped} $rule $field=${text}ms — input requires unsigned whole seconds\n")?
                         continue
                     }
                     if ms % 1000 != 0 {
                         assert expect.as_str()? == "ValidationError"
                         skipped += 1
+                        std.sys.Stdio.write_out("skip numbers.json #${passed + skipped} $rule $field=${text}ms — fractional seconds cannot be passed to this field\n")?
                         continue
                     }
                     ok = (try numeric_options(field, ms / 1000)).is_ok()
@@ -382,6 +387,7 @@ test "records.json" {
     }
 }
 
+// spec: r1 E2a, E2b, E4e, F4
 test "errors.json" {
     provide { std.sys.Host } {
         let data = fixture("errors")?
@@ -418,6 +424,7 @@ test "errors.json" {
     }
 }
 
+// spec: r1 E4a
 test "error code table matches the authoritative API contract" {
     provide { std.sys.Host } {
         let data = read_spec_file("s2/v1/error-codes.json")?

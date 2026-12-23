@@ -60,6 +60,7 @@ test "s2s-frames.json" {
     }
 }
 
+// spec: r1 C6
 test "frame encoder writes prefixes and only compresses large payloads" {
     let short = s2.s2s.encode([1u8, 2, 3], .Gzip, true)?
     assert std.enc.hex_str(short) == "00000410010203"
@@ -86,6 +87,7 @@ test "frame encoder writes prefixes and only compresses large payloads" {
     assert (try s2.s2s.encode(too_large.view_of(), .None, false)).is_err()
 }
 
+// spec: r1 C6
 test "incompressible payload at the limit falls back to an uncompressed frame" {
     let payload = std.rand.stream_bytes(42, s2.s2s.MAX_PAYLOAD_BYTES)
     for compression in [s2.retry.Compression.Gzip, .Zstd] {

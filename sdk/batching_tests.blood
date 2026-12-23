@@ -94,6 +94,7 @@ priv fn check_batching_vectors(synchronous: bool) needs { std.sys.Env, std.sys.F
         std.sys.Stdio.write_out("batcher.json ($mode): $passed passed, 0 skipped\n")?
 }
 
+// spec: r1 A5b, A5c
 test "batcher.json" {
     provide { std.sys.Host } {
         check_batching_vectors(false)?

@@ -6,6 +6,7 @@ priv fn batch() -> s2.records.AppendBatch fails { s2.errors.S2Error } {
     s2.records.AppendBatch.new([s2.records.AppendRecord.new(b"hello".to_vec(), [], .None)?], .Some(1), .None)?
 }
 
+// spec: r1 C2, T2c, T7a, T7b
 test "live append options override client retry policy and timeouts" {
     provide { std.sys.Host } {
         let settings = s2.retry.ClientSettings { connection_timeout: 3.0, request_timeout: 5.0 }
@@ -103,6 +104,7 @@ test "unary records request headers, base64, query and decoded responses" {
     }
 }
 
+// spec: r1 C8, F2, M1, M3, M4, M5, M6
 test "management calls, open enums and empty pages" {
     provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
         let client = s2.S2Client.new("test-token", s2.endpoints.Endpoints.defaults(), s2.retry.ClientSettings {})?
@@ -162,6 +164,7 @@ test "management calls, open enums and empty pages" {
     }
 }
 
+// spec: r1 T1, T2a, T3, T4, T6c
 test "repeated retry-after-ms headers on an HTTP response are ignored" {
     let headers = http.ClientHeaders.new()
     headers.append("retry-after-ms", "20000")?

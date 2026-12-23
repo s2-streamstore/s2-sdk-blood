@@ -196,6 +196,7 @@ test "read_state.json" {
     }
 }
 
+// spec: r1 R1, R2
 test "read options omit tail zero and reject invalid stops" {
     let start = s2.numbers.ReadStart {}
     let empty = s2.read_session.Query { start, stop: s2.numbers.ReadStop {} }
@@ -214,6 +215,7 @@ test "read options omit tail zero and reject invalid stops" {
     }
 }
 
+// spec: r1 R6a, R8, R9a
 test "batch view delivers buffered records and ignores heartbeats" {
     let query = s2.read_session.Query { start: s2.numbers.ReadStart {}, stop: s2.numbers.ReadStop { count: .Some(2) } }
     let s = s2.read_session.ReadSession.new(query, s2.read_session.Config {}, s2.errors.Context { operation: "read" })?
@@ -244,6 +246,7 @@ test "batch view delivers buffered records and ignores heartbeats" {
     assert s.next_action(1.0).is_none()
 }
 
+// spec: r1 R10d
 test "read retries resume rounded wait and continue with full wait after catching up" {
     let query = s2.read_session.Query { start: s2.numbers.ReadStart {}, stop: s2.numbers.ReadStop { wait: .Some(5) } }
     let config = s2.read_session.Config { retry: s2.retry.RetryConfig { min_base_delay: 0.0, max_base_delay: 0.0 } }
