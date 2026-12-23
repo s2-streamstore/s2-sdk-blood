@@ -1,4 +1,16 @@
-# S2 SDK for Blood
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/s2-streamstore/s2/main/assets/s2-white.png">
+    <img src="https://raw.githubusercontent.com/s2-streamstore/s2/main/assets/s2-black.png" height="60" alt="S2">
+  </picture>
+  <h1>Blood SDK for S2</h1>
+
+[![Release](https://img.shields.io/github/v/release/s2-streamstore/s2-sdk-blood)](https://github.com/s2-streamstore/s2-sdk-blood/releases/latest)
+[![CI](https://github.com/s2-streamstore/s2-sdk-blood/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/s2-streamstore/s2-sdk-blood/actions/workflows/ci.yml)
+[![Discord](https://img.shields.io/discord/1209937852528599092?logo=discord)](https://discord.gg/vTCs7kMkAf)
+[![MIT License](https://img.shields.io/github/license/s2-streamstore/s2-sdk-blood)](LICENSE)
+
+</div>
 
 A Blood 0.0.19 library for [S2](https://s2.dev/), exposed under the `s2` namespace.
 `S2Client`, `S2Basin`, and `S2Stream` provide unary tail checks, appends, and
@@ -6,6 +18,9 @@ reads, plus management APIs for basins, streams, access tokens, network policies
 and metrics. The package also provides `AppendSession`, `Producer`,
 `ReadSession`, `Batcher`, and `BatchAccumulator`, with live `s2s` streaming over
 HTTP/2 and codecs for the `s2.v1` protobuf messages.
+
+The SDK targets [S2 SDK Specification, Revision 1 (Draft)](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md).
+See [known limitations](#known-limitations) and the [changelog](CHANGELOG.md).
 
 ## Quick start with S2 Lite
 
@@ -24,18 +39,20 @@ export S2_BASIN_ENDPOINT=http://localhost:8080
 export S2_ACCESS_TOKEN=ignored
 ```
 
-From a new directory, download the starter from the [latest release](https://github.com/s2-streamstore/s2-sdk-blood/releases/latest):
+Run the quickstart from the repository:
 
 ```sh
-curl -fsSLO https://github.com/s2-streamstore/s2-sdk-blood/releases/latest/download/hello-s2.tar.gz
-tar -xzf hello-s2.tar.gz
+git clone https://github.com/s2-streamstore/s2-sdk-blood.git
+cd s2-sdk-blood
 blood pkg fetch
-blood run
+blood run examples.quickstart.main
 ```
 
 Expect `Read hello at sequence number 0`. The app creates and deletes its own
-basin and stream. Edit `quickstart.blood` and run it again. To try the SDK from
-a checkout, [run the examples directly](#run-the-examples-against-s2-lite).
+basin and stream. For a standalone app, download `hello-s2.tar.gz` from the
+[latest release](https://github.com/s2-streamstore/s2-sdk-blood/releases/latest)
+and follow that release's instructions. See the [upgrade notes](CHANGELOG.md#upgrading-from-010)
+for the configuration change since v0.1.0.
 
 ## Add S2 to an existing app
 
@@ -175,24 +192,25 @@ management, unary appends and reads, and HTTP/2 append, producer, and read
 sessions. It runs when `S2_ACCOUNT_ENDPOINT` is set and `S2_ACCESS_TOKEN` is
 `ignored`, the placeholder Lite prints at startup.
 
-## Cutting a release
-
-Update the version in `sdk/package.blood` and the matching `vX.Y.Z` tag in
-`starter/package.blood` together. Once the change passes CI and lands on
-`main`, tag the tested commit and push the tag (for example,
-`git tag v0.1.0 <commit>` and `git push origin v0.1.0`).
-
-CI checks that the tag matches the package version and runs the starter
-against S2 Lite using the public Git tag. After the checks pass, GitHub
-publishes the release with generated notes and the tested starter archive.
-
 ## Known limitations
 
 - Blood 0.0.19 is pre-alpha; its TLS and cryptography are unaudited. Do not use
   this transport in production.
+- Producers need the caller to drive I/O. After submitting records, call
+  `flush()`, wait on a ticket, or keep calling `drive()` to make progress.
 - Streaming opens an HTTP/2 connection per attempt rather than using a
   client-owned pool.
 - `client.close()` sets a shared shutdown flag. It rejects new operations but
   does not immediately interrupt blocked unary I/O or settle undriven sessions.
 - Use a unary HTTP layer that does not follow redirects, such as the one in the
   example. The SDK cannot override redirect handling inside a supplied layer.
+
+## Feedback and contributions
+
+[Report a bug or request a feature](https://github.com/s2-streamstore/s2-sdk-blood/issues),
+join [Discord](https://discord.gg/vTCs7kMkAf), or email [hi@s2.dev](mailto:hi@s2.dev).
+See [Contributing](CONTRIBUTING.md) for development and release instructions.
+
+## License
+
+[MIT](LICENSE)
