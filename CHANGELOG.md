@@ -3,6 +3,9 @@
 ## Unreleased
 
 - Take one read step with `poll_event()` or `poll_batch_event()`. Collect settled producer or append tickets with `try_wait()` without waiting for network I/O.
+- Iterate lazily with `list_all_basins`, `list_all_streams`, `list_all_access_tokens`, and `list_all_network_policies`.
+- Provision resources with `ensure_basin` and `ensure_stream`. Inspect locations and manage the account default.
+- Let the service validate a zero retention age, preserving the server's error code and status.
 - Observe read heartbeats with `next_event()` and `next_batch_event()`. Switch between events, records, and batches on one cursor. Inspect `state()` or end a live read with `close()` or `abort()`.
 - Start a read with `Query.from_timestamp()` or `Query.from_tail()`.
 - Use `stream.with_producer()` to send batches and collect acknowledgments while the caller is idle. Scope exit drains accepted records.

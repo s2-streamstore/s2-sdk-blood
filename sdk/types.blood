@@ -59,6 +59,12 @@ pub struct EnsureBasinRequest {
     pub location: Option<str> = .None,
 }
 
+/// Resource returned by an ensure operation, together with the last attempt's result.
+pub struct EnsureOutput<T> {
+    pub info: T,
+    pub result: ProvisionResult,
+}
+
 @derive(std.Json)
 pub struct StreamConfig {
     pub delete_on_empty: Option<DeleteOnEmptyConfig> = .None,
@@ -68,9 +74,7 @@ pub struct StreamConfig {
 }
 
 pub fn StreamConfig.validate(config: StreamConfig) fails { s2.errors.S2Error } {
-    if config.retention_policy is .Some(.Age(0)) {
-        fail s2.errors.validation("configure stream", "retention age must be positive")
-    }
+    // Age is an unsigned count of whole seconds. S2 enforces its positivity on the server.
     if config.retention_policy is .Some(.Unknown(_)) {
         fail s2.errors.validation("configure stream", "unknown retention policy")
     }

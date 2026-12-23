@@ -104,6 +104,34 @@ pub fn main() fails { s2.errors.S2Error } {
 }
 ```
 
+## Discover and provision resources
+
+Page through matching streams without loading the full list into memory. A
+listing borrows its client or basin and fetches the first page on `next()`.
+
+```blood
+let rooms = basin.list_all_streams(s2.types.ListOptions { prefix: .Some("afterimage/") })
+while rooms.next()? is .Some(info) {
+    std.sys.Stdio.write_out("${info.name}\n")?
+}
+```
+
+The client also exposes `list_all_basins()`, `list_all_access_tokens()`, and
+`list_all_network_policies()`. Pass `true` as the second argument to the basin
+or stream listing to include resources awaiting deletion. A page error ends
+iteration. Use `list_streams()` and the other single-page methods when you
+want to manage the cursor yourself.
+
+`client.ensure_basin()` and `basin.ensure_stream()` create a resource or
+replace its configuration. **Omitted settings revert to their defaults.**
+Use `reconfigure_basin()` or `reconfigure_stream()` to change specific fields.
+An ensure call returns `info` and the last attempt's `result` (`.Created`,
+`.Updated`, or `.Noop`).
+
+Use `client.list_locations()` and `client.get_default_location()` to inspect
+placement options. `client.set_default_location(name)` affects new basins for
+the whole account.
+
 ## Streaming
 
 Use `stream.with_producer()` to batch writes while your code does other work.
