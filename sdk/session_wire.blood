@@ -227,9 +227,14 @@ pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = 
             // before reading. Give writes the attempt deadline first.
             if write_deadline is .Some(until) {
                 let remaining = std.num.max(0.0, until - now_seconds())
-                if (try socket.flush(http.read_deadline(now, milliseconds(remaining)))).is_err() {
+                if (try socket.flush(http.read_deadline(now, milliseconds(remaining)))) is .Err(fault) {
                     http.H2Socket.close(move socket)
-                    return .Failure { error: w.lost(false), retry_after_ms: .None }
+                    let error = match fault {
+                        .Timeout {} => s2.errors.S2Error.TimeoutError { context: w.context.clone(), message: "append attempt timed out" },
+                        .Cancelled {} => s2.errors.S2Error.AbortedError { context: w.context.clone() },
+                        _ => w.lost(false),
+                    }
+                    return .Failure { error, retry_after_ms: .None }
                 }
             }
             let result: Option<http.H2Poll> = try socket.poll_stream(deadline)
