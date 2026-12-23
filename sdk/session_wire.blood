@@ -190,7 +190,17 @@ priv fn SessionWire.response_headers(mut w: SessionWire, fields: [http.H2Field])
     }
 }
 
-pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64) -> SessionEvent
+// While disconnected there is no socket to block on during retry backoff or producer linger.
+pub fn sleep_until(wake: Option<f64>, budget_ms: u64) needs { std.sys.Clock } {
+    let .Some(deadline) = wake else { return }
+    let remaining = deadline - now_seconds()
+    if remaining > 0.0 {
+        let seconds = std.num.min(remaining, budget_ms.to_f64() / 1000.0)
+        std.sys.Clock.sleep(std.time.nanos((seconds * 1_000_000_000.0).to_u64()))
+    }
+}
+
+pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = .None) -> SessionEvent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let buffered = w.decode_pending()
@@ -213,7 +223,7 @@ pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64) -> SessionEvent
             if credit_failed { return .Failure { error: w.lost(false), retry_after_ms: .None } }
             move result
         },
-        .None => return .Pending,
+        .None => { sleep_until(wake, budget_ms); return .Pending },
     }
     match polled {
         .None | .Some(.Eof) => return .Failure { error: w.lost(false), retry_after_ms: .None },

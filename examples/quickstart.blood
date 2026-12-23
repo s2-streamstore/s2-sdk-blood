@@ -4,13 +4,10 @@ priv fn append_and_read(stream: s2.S2Stream)
     needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { s2.errors.S2Error }
 {
-    let record = s2.records.AppendRecord.new(b"hello".to_vec(), [], .None)?
-    let ack = stream.append(s2.records.AppendBatch.new([move record], .Some(0), .None)?)?
-    let .Some(start) = ack.start else { fail s2.errors.validation("quickstart", "append did not return a start position") }
-    let batch = stream.read(s2.read_session.Query {
-        start: s2.numbers.ReadStart { position: .SeqNum(start.seq_num) },
-        stop: s2.numbers.ReadStop { count: .Some(1), wait: .Some(0) },
-    })?
+    let record = s2.records.AppendRecord.new(b"hello".to_vec())?
+    let position = stream.append_record(move record)?
+    let query = s2.read_session.Query.from_seq_num(position.seq_num, .{ count: .Some(1) })
+    let batch = stream.read(query)?
     if batch.records.len() != 1 || !std.bytes.eq(batch.records[0].body, "hello") {
         fail s2.errors.validation("quickstart", "read did not return the appended record")
     }

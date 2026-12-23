@@ -60,39 +60,56 @@ pub fn main() fails { s2.errors.S2Error } {
         let stream = basin.stream("events")?
         defer s2.S2Stream.release(move stream)
 
-        let record = s2.records.AppendRecord.new(b"hello".to_vec(), [], .None)?
-        let batch = s2.records.AppendBatch.new([move record], .None, .None)?
-        let ack = stream.append(batch)?
-        let start = ack.start ?? fail s2.errors.validation("example", "missing append start")
-        let query = s2.read_session.Query {
-            start: s2.numbers.ReadStart { position: .SeqNum(start.seq_num) },
-            stop: s2.numbers.ReadStop { count: .Some(1) },
-        }
-        let _ = stream.read(query)?
+        let record = s2.records.AppendRecord.new(b"hello".to_vec())?
+        let position = stream.append_record(move record)?
+        let query = s2.read_session.Query.from_seq_num(position.seq_num, .{ count: .Some(1) })
+        let batch = stream.read(query)?
 
-        let live = stream.read_session(query)?
-        defer s2.LiveReadSession.release(move live)
-        if live.session.start_pull(s2.read_session.Pull {}) {
-            loop {
-                live.drive()
-                if live.session.take_item() is .Some(item) {
-                    if item is .Error(error) { fail error.clone() }
-                    break
-                }
-            }
+        let reader = stream.read_session(query)?
+        defer s2.LiveReadSession.release(move reader)
+        let first = reader.next_record()?
+        if batch.records.len() != 1 || !(first is .Some(item) && item.body == batch.records[0].body) {
+            fail s2.errors.validation("example", "reads did not return the same record")
         }
     }
 }
 ```
 
-Live sessions are caller-driven: call `drive()` to advance network I/O and
-inspect the wrapped state machine for records or acknowledgments. Release the
-session handle when finished.
+## Streaming
 
-For append sessions and producers, call `take_outcome(ticket)` to collect
-and release a settled ticket. It returns `None` while the ticket is pending
-or after it has been collected. Use `outcome(ticket)` for a non-consuming peek,
-or `take_submission(ticket)` to collect a canceled or rejected submission.
+A producer batches records. `submit` waits for capacity and returns a ticket.
+`flush` sends the partial batch and waits for all accepted records. Collect
+each ticket once with `wait`, in any order, to get its sequence number and
+release the stored result. For batches you build yourself, use
+`stream.append_session()` with the same `submit` and `wait` pattern.
+
+```blood
+let producer = stream.producer()?
+defer s2.LiveProducer.release(move producer)
+let ticket = producer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
+producer.flush()?
+let ack = producer.wait(ticket)?
+```
+
+`next_record()` and `next_batch()` block for data and share a cursor. Pass
+`.UntilCaughtUp` to stop at the observed tail. You can then follow new writes
+on the same session. Errors propagate through `?`.
+
+```blood
+let reader = stream.read_session(s2.read_session.Query.from_seq_num(0))?
+defer s2.LiveReadSession.release(move reader)
+while reader.next_record(.UntilCaughtUp)? is .Some(record) {
+    std.sys.Stdio.write_out("Read sequence number ${record.position.seq_num}\n") catch {
+        _ => fail s2.errors.validation("example", "could not write output"),
+    }
+}
+let next = reader.next_record()?
+```
+
+Sessions perform I/O during calls. For integration with an event loop, use
+`drive()` and the underlying state machine. Finish a manual pull and collect
+its item before switching to a blocking read. See the
+[streaming example](examples/streaming.blood) for a runnable program.
 
 ## Tests and conformance
 
