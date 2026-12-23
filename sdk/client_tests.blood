@@ -50,6 +50,15 @@ test "basin config JSON omits unset flags and preserves explicit false" {
     assert (try std.json.decode<s2.types.BasinConfig>("{\"create_stream_on_append\":42}")).is_err()
 }
 
+// spec: r1 C7
+test "wire version matches the installable SDK manifest" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("sdk/package.blood") ?? std.sys.Fs.read_text("package.blood")?
+        assert manifest.contains("version: \"${s2.VERSION}\"")
+    }
+}
+
+// spec: r1 C4, C6, C7, C12, T4
 test "unary records request headers, base64, query and decoded responses" {
     provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
         let base = "http://127.0.0.1:8080"
@@ -78,6 +87,7 @@ test "unary records request headers, base64, query and decoded responses" {
         assert requests.len() == 3
         for req in requests {
             assert req.headers.get("authorization") == .Some("Bearer test-token")
+            assert req.headers.get("user-agent") == .Some("s2-sdk-blood/${s2.VERSION}")
             assert req.headers.get("s2-basin") == .Some("examples")
             assert req.headers.get("accept-encoding") == .Some("identity")
             assert req.headers.get("s2-attempt") == .Some("1")
@@ -180,10 +190,13 @@ priv fn serve_append_run(mut sock: http.H2Socket) -> bool
     let .Some(.Headers { stream, headers, end_stream }) = sock.next_stream(deadline)? else { return false }
     assert !end_stream
     let content_type = false
+    let user_agent = false
     for field in headers {
         if field.named("content-type") { content_type = std.bytes.eq(field.value, "s2s/proto") }
+        if field.named("user-agent") { user_agent = std.bytes.eq(field.value, "s2-sdk-blood/${s2.VERSION}") }
     }
     assert content_type
+    assert user_agent
     sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "s2s/proto")], false)?
     let decoder = s2.s2s.Decoder.new(s2.errors.Context { operation: "loopback" }, .None)
     loop {
@@ -249,6 +262,7 @@ priv fn accept_peer(listener: std.os.Fd) -> Option<std.os.Fd>
     } catch { std.sys.IoError { .. } => .None }
 }
 
+// spec: r1 C7
 test "live HTTP2 s2s append session frame round trip" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
         std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks }

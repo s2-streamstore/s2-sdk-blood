@@ -22,6 +22,11 @@ HTTP/2 and codecs for the `s2.v1` protobuf messages.
 The SDK targets [S2 SDK Specification, Revision 1 (Draft)](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md).
 See [known limitations](#known-limitations) and the [changelog](CHANGELOG.md).
 
+Try [Afterimage](https://github.com/s2-streamstore/afterimage), a native Blood
+pixel canvas built on this SDK. Draw in two windows, rewind the stream, and
+fork an earlier frame into a new stream. Its `./demo` script starts S2 Lite
+and both windows on macOS.
+
 ## Quick start with S2 Lite
 
 Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
