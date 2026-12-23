@@ -211,12 +211,11 @@ priv fn numeric_options(field: str, n: u64) fails { s2.errors.S2Error } {
             assert value == n
         },
         "stream_config.retention_age" => {
-            let ages = s2.numbers.StreamAges { retention_age: .Some(n) }
-            assert ages.retention_age == Option<u64>.Some(n)
+            s2.types.StreamConfig { retention_policy: .Some(.Age(n)) }.validate()?
+            s2.types.StreamReconfiguration { retention_policy: .Set(.Age(n)) }.validate()?
         },
         "stream_config.delete_on_empty.min_age" => {
-            let ages = s2.numbers.StreamAges { delete_on_empty_min_age: .Some(n) }
-            assert ages.delete_on_empty_min_age == Option<u64>.Some(n)
+            s2.types.StreamConfig { delete_on_empty: .Some(.{ min_age_secs: .Some(n) }) }.validate()?
         },
         "trim.seq_num" => { assert s2.records.trim(n, .None).body().len == 8 },
         _ => fail s2.errors.validation("test numeric vector", "unknown numeric field $field"),
