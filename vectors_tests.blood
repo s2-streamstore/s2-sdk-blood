@@ -1,9 +1,13 @@
 namespace s2.vector_tests
 
-priv const ROOT: str = "/home/ubuntu/repos/s2-specs"
+priv fn read_spec_file(path: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let configured = std.sys.Env.var("S2_SPECS_DIR") ?? ""
+    let root = if configured.is_empty() { "s2-specs" } else { configured }
+    std.sys.Fs.read("$root/$path")?
+}
 
-priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.read("$ROOT/sdk/vectors/$name.json")?
+pub fn fixture(name: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    read_spec_file("sdk/vectors/$name.json")?
 }
 
 priv fn expected(cursor: std.json.Cursor) -> std.json.Cursor fails { std.json.Bad } {
@@ -396,7 +400,7 @@ test "errors.json" {
 
 test "error code table matches the authoritative API contract" {
     provide { std.sys.Host } {
-        let data = std.sys.Fs.read("$ROOT/s2/v1/error-codes.json")?
+        let data = read_spec_file("s2/v1/error-codes.json")?
         let codes = std.json.Cursor.new(data).field("codes")?
         while codes.next_elem()? is .Some(row) {
             let code = row.field("code")?.as_str()?

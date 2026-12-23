@@ -15,7 +15,7 @@ priv fn check_messages(messages: [s2.s2s.Message], mut expected: std.json.Cursor
 
 test "s2s-frames.json" {
     provide { std.sys.Host } {
-        let data = std.sys.Fs.read("/home/ubuntu/repos/s2-specs/sdk/vectors/s2s-frames.json")?
+        let data = s2.vector_tests.fixture("s2s-frames")?
         let cases = std.json.Cursor.new(data).field("cases")?
         let count: u64 = 0
         while cases.next_elem()? is .Some(case_) {

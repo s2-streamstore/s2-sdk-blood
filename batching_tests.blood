@@ -37,8 +37,8 @@ priv fn verify_batch(batch: s2.records.AppendBatch, mut expected: std.json.Curso
     } else { assert batch.match_seq_num().is_none() }
 }
 
-priv fn check_batching_vectors(synchronous: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow, std.NotFound, s2.errors.S2Error } {
-        let data = std.sys.Fs.read("/home/ubuntu/repos/s2-specs/sdk/vectors/batcher.json")?
+priv fn check_batching_vectors(synchronous: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow, std.NotFound, s2.errors.S2Error } {
+        let data = s2.vector_tests.fixture("batcher")?
         let cases = std.json.Cursor.new(data).field("cases")?
         let passed: u64 = 0
         while cases.next_elem()? is .Some(v) {
@@ -103,7 +103,7 @@ test "batcher.json" {
 
 test "batcher_state.json" {
     provide { std.sys.Host } {
-        let data = std.sys.Fs.read("/home/ubuntu/repos/s2-specs/sdk/vectors/batcher_state.json")?
+        let data = s2.vector_tests.fixture("batcher_state")?
         let cases = std.json.Cursor.new(data).field("cases")?
         let passed: u64 = 0
         while cases.next_elem()? is .Some(v) {

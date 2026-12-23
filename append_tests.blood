@@ -263,7 +263,7 @@ priv fn script(move steps: std.json.Cursor) -> Vec<Vec<u8>> fails { std.json.Bad
 
 test "append_state.json" {
     provide { std.sys.Host } {
-        let bytes = std.sys.Fs.read("/home/ubuntu/repos/s2-specs/sdk/vectors/append_state.json")?
+        let bytes = s2.vector_tests.fixture("append_state")?
         let cases = std.json.Cursor.new(bytes).field("cases")?
         let passed: u64 = 0
         while cases.next_elem()? is .Some(case_) {
