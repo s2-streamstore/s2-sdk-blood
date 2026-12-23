@@ -1,0 +1,108 @@
+namespace s2.listing_tests
+
+priv fn info(name: str, deleted: bool = false) -> str {
+    let extra = if deleted { ",\"deleted_at\":\"2026-01-02T00:00:00Z\"" } else { "" }
+    "{\"name\":\"$name\",\"created_at\":\"2026-01-01T00:00:00Z\"$extra}"
+}
+
+priv fn page(target: str, items: str, more: bool) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Get, .Target { target: target.clone() }, 200, "{\"streams\":[$items],\"has_more\":$more}")
+}
+
+// spec: r1 M6 M7 M8 C10
+test "lazy stream listing snapshots options and advances across fully filtered pages" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test")?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        page("/v1/streams?prefix=x&start_after=x0&limit=2", "${info("x1", true)},${info("x2", true)}", true)
+        page("/v1/streams?prefix=x&start_after=x2&limit=2", "${info("x3")},${info("x4", true)}", true)
+        page("/v1/streams?prefix=x&start_after=x4&limit=2", "${info("x5")},${info("x6")}", false)
+        let options = s2.types.ListOptions { prefix: .Some("x"), start_after: .Some("x0"), limit: .Some(2) }
+        let listing = basin.list_all_streams(options)
+        let with_deleted = basin.list_all_streams(options, true)
+        options.prefix = .Some("changed")
+        assert http.ClientStubCtrl.request_count() == 0
+        assert listing.next()? is .Some(s) && s.name == "x3"
+        assert http.ClientStubCtrl.request_count() == 2
+        assert listing.next()? is .Some(s) && s.name == "x5"
+        assert http.ClientStubCtrl.request_count() == 3
+        assert listing.next()? is .Some(s) && s.name == "x6"
+        assert listing.next()?.is_none() && listing.next()?.is_none()
+        assert http.ClientStubCtrl.request_count() == 3
+        assert with_deleted.next()? is .Some(s) && s.name == "x1" && s.deleted_at.is_some()
+    }
+}
+
+// spec: r1 M6 M7
+test "list rejects nonadvancing UTF-8 keys before yielding any item, then stops" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test")?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        page("/v1/streams", info("é"), true)
+        page("/v1/streams?start_after=%C3%A9", "${info("Ω")},${info("z")}", false)
+        let listing = basin.list_all_streams()
+        assert listing.next()? is .Some(s) && s.name == "é"
+        assert (try listing.next()).err() is .Some(.ProtocolError { .. })
+        assert listing.next()?.is_none()
+        http.ClientStubCtrl.clear_routes()
+        page("/v1/streams?start_after=a", info("a"), true)
+        let equal = basin.list_all_streams(s2.types.ListOptions { start_after: .Some("a") })
+        assert (try equal.next()).err() is .Some(.ProtocolError { .. })
+        assert equal.next()?.is_none()
+        page("/v1/streams", "", true)
+        let empty = basin.list_all_streams()
+        assert (try empty.next()).err() is .Some(.ProtocolError { .. })
+        assert empty.next()?.is_none()
+        http.ClientStubCtrl.clear_routes()
+        page("/v1/streams", "${info("a")},${info("", true)}", true)
+        let no_key = basin.list_all_streams()
+        assert (try no_key.next()).err() is .Some(.ProtocolError { .. })
+        assert no_key.next()?.is_none()
+        assert http.ClientStubCtrl.request_count() == 5
+    }
+}
+
+// spec: r1 M7 M8 C12
+test "list delivers buffered basins after close and fails only at the next fetch" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test")?
+        defer s2.S2Client.release(move client)
+        let names = "${info("alpha")},${info("beta", true)},${info("gamma")}"
+        http.ClientStubCtrl.on_get("/v1/basins", 200, "{\"basins\":[$names],\"has_more\":true}")
+        let listing = client.list_all_basins()
+        let lazy = client.list_all_basins()
+        assert listing.next()? is .Some(b) && b.name == "alpha"
+        client.close()
+        assert listing.next()? is .Some(b) && b.name == "gamma"
+        assert (try listing.next()).err() is .Some(.ClientClosedError { .. })
+        assert listing.next()?.is_none()
+        assert (try lazy.next()).err() is .Some(.ClientClosedError { .. })
+        assert lazy.next()?.is_none()
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+// spec: r1 M7
+test "account iterators use token IDs and policy slugs as page keys" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let client = s2.S2Client.new("test")?
+        defer s2.S2Client.release(move client)
+        let token = r#"{"id":"token","scope":{},"auto_prefix_streams":false}"#
+        let policy = r#"{"id":"abc","slug":"policy","created_at":"2026-01-01T00:00:00Z","policy":{"public_net":{"cidrs":["192.0.2.0/24"]}}}"#
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/access-tokens" }, 200, "{\"access_tokens\":[$token],\"has_more\":true}")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/access-tokens?start_after=token" }, 200, "{\"access_tokens\":[],\"has_more\":false}")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/network-policies" }, 200, "{\"network_policies\":[$policy],\"has_more\":true}")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/network-policies?start_after=policy" }, 200, "{\"network_policies\":[],\"has_more\":false}")
+        let tokens = client.list_all_access_tokens()
+        assert tokens.next()? is .Some(t) && t.id == "token"
+        assert tokens.next()?.is_none()
+        let policies = client.list_all_network_policies()
+        assert policies.next()? is .Some(p) && p.id == "abc"
+        assert policies.next()?.is_none()
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}

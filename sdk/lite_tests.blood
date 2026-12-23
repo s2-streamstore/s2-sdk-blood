@@ -112,6 +112,12 @@ priv fn exercise()
     let basins = client.list_basins(s2.types.ListOptions { prefix: .Some(name.clone()) })?
     require(basins.basins.len() == 1 && basins.basins[0].name == name, "list_basins did not return created basin")?
     let _ = client.get_basin_config(name)?
+    // spec: r1 M2
+    let configured = client.ensure_basin(name, s2.types.EnsureBasinRequest {
+        config: .Some(s2.types.BasinConfig { create_stream_on_read: .Some(true) }),
+    })?
+    require(configured.info.name == name && !(configured.result is .Created), "ensure_basin replaced the wrong basin")?
+    require(client.get_basin_config(name)?.create_stream_on_read == .Some(true), "ensure_basin did not set the configured value")?
     let basin = client.basin(name)?
     defer s2.S2Basin.release(move basin)
     let events = "events"
@@ -121,7 +127,17 @@ priv fn exercise()
     require(info.name == events, "create_stream returned a different stream")?
     let streams = basin.list_streams()?
     require(streams.streams.len() == 1 && streams.streams[0].name == events, "list_streams did not return created stream")?
-    let _ = basin.get_stream_config(events)?
+    let cfg = s2.types.StreamConfig { retention_policy: .Some(.Age(86400)) }
+    let ensured = basin.ensure_stream(events, cfg)?
+    require(ensured.info.name == events && !(ensured.result is .Created), "ensure_stream did not update the stream")?
+    require(basin.get_stream_config(events)?.retention_policy is .Some(.Age(86400)), "ensure_stream did not set retention")?
+    // spec: r1 D5
+    let zero = s2.types.StreamConfig { retention_policy: .Some(.Age(0)) }
+    let invalid = (try basin.ensure_stream(events, zero)).err()
+    require(invalid is .Some(.ServerError(server)) && server.status == 422, "expected service validation of zero retention age")?
+    // spec: r1 M7
+    let listing = basin.list_all_streams(s2.types.ListOptions { prefix: .Some("ev") })
+    require(listing.next()? is .Some(entry) && entry.name == events && listing.next()?.is_none(), "list_all_streams returned the wrong streams")?
     let stream = basin.stream(events)?
     defer s2.S2Stream.release(move stream)
     require(stream.check_tail()?.seq_num == 0, "new stream tail not zero")?
