@@ -555,7 +555,10 @@ priv fn read_failure(port: u16) -> Result<bool, str>
     } catch { error => .Err(error.message()) }
 }
 
-priv fn serve_missing(move peer: std.os.Fd) -> bool
+@derive(Copy)
+priv enum ErrorBody { Complete, Interrupted, Stalled }
+
+priv fn serve_missing(move peer: std.os.Fd, body: ErrorBody = .Complete) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { http.FetchError, http.H2Error }
 {
@@ -564,8 +567,13 @@ priv fn serve_missing(move peer: std.os.Fd) -> bool
     let deadline = http.read_deadline(std.sys.Clock.now(), 3000)
     let .Some(.Headers { stream, .. }) = sock.next_stream(deadline)? else { return false }
     sock.send_headers(stream, [http.H2Field.new(":status", "404"), http.H2Field.new("content-type", "application/json")], false)?
-    sock.send_data(stream, std.bytes.of_str(r#"{"code":"stream_not_found","message":"not found"}"#), true)?
+    // Even a valid JSON prefix is untrustworthy without END_STREAM.
+    sock.send_data(stream, std.bytes.of_str(r#"{"code":"stream_not_found","message":"not found"}"#), body is .Complete)?
     sock.flush(deadline)?
+    if body is .Stalled {
+        // The client may reset the stream or close its connection on timeout.
+        let _ = sock.next_stream(deadline) ?? .None
+    }
     true
 }
 
@@ -585,6 +593,83 @@ test "a terminal HTTP2 read failure is reported only by iteration, even after re
             if result is .Ok(.Err(message)) { std.sys.Stdio.write_out("$message\n")? }
             assert served
             assert result is .Ok(.Ok(true))
+        }
+    }
+}
+
+@derive(Copy)
+priv enum SessionKind { Reader, Append, Producer, Scoped }
+
+priv fn request_failure(stream: s2.S2Stream, kind: SessionKind)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    match kind {
+        .Reader => {
+            let reader = stream.read_session(s2.read_session.Query.from_seq_num(0))?
+            defer s2.LiveReadSession.release(move reader)
+            let _ = reader.next_record()?
+        },
+        .Append => {
+            let writer = stream.append_session()?
+            defer s2.LiveAppendSession.release(move writer)
+            let _ = writer.submit(batch()?)?
+            writer.close()?
+        },
+        .Producer => {
+            let writer = stream.producer()?
+            defer s2.LiveProducer.release(move writer)
+            let _ = writer.submit(s2.records.AppendRecord.new(b"data".to_vec())?)?
+            writer.close()?
+        },
+        .Scoped => {
+            let _ = stream.with_producer() { writer =>
+                writer.submit(s2.records.AppendRecord.new(b"data".to_vec())?)?
+            }?
+        },
+    }
+}
+
+priv fn incomplete_response(port: u16, kind: SessionKind) -> Result<bool, str>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    try {
+        let origin = "http://127.0.0.1:$port"
+        let settings = s2.retry.ClientSettings { request_timeout: 0.25, retry: .{ max_attempts: 1 } }
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.new(origin, origin)?, settings)?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("missing")?
+        defer s2.S2Stream.release(move stream)
+        let .Err(error) = try request_failure(stream, kind) else { return .Err("expected a server error") }
+        if error is .ServerError(server) && server.status == 404 && server.code.is_none() && server.message == "404" {
+            return .Ok(true)
+        }
+        .Err(error.message())
+    } catch { error => .Err(error.message()) }
+}
+
+// spec: r1 E2, T7, T7b
+test "HTTP2 sessions keep the server status when an error body stalls or ends abruptly" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        for body in [ErrorBody.Stalled, ErrorBody.Interrupted] {
+            for kind in [SessionKind.Reader, SessionKind.Append, SessionKind.Producer, SessionKind.Scoped] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port = std.sys.Net.local_port(listener)?
+                scope {
+                    let client: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork { incomplete_response(port, kind) }
+                    let served = match move accept_peer(listener) {
+                        .Some(peer) => serve_missing(move peer, body) ?? false,
+                        .None => false,
+                    }
+                    let result = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client)
+                    if result is .Ok(.Err(message)) { std.sys.Stdio.write_out("$message\n")? }
+                    assert served
+                    assert result is .Ok(.Ok(true))
+                }
+            }
         }
     }
 }

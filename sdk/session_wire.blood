@@ -33,6 +33,10 @@ pub fn SessionWire.new(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<
 
 pub fn SessionWire.client_is_closed(w: SessionWire) -> bool { closed(w.flag) }
 
+/// After non-2xx headers the wire owns the request deadline. Expiry
+/// preserves the known status instead of failing the attempt as a timeout.
+pub fn SessionWire.receiving_error(w: SessionWire) -> bool { w.status >= 300 && w.socket.is_some() }
+
 pub fn SessionWire.set_timeouts(mut w: SessionWire, connection: f64, request: f64) {
     w.timeouts = .Some((connection, request))
 }
@@ -212,15 +216,32 @@ pub fn sleep_until(wake: Option<f64>, budget_ms: u64) needs { std.sys.Clock } {
 pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = .None, write_deadline: Option<f64> = .None) -> SessionEvent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
+    if w.socket.is_none() {
+        sleep_until(wake, budget_ms)
+        return .Pending
+    }
     let buffered = w.decode_pending()
     if !(buffered is .Pending) { return move buffered }
     let now = std.sys.Clock.now()
-    if w.status >= 300 && now >= w.request_deadline {
-        w.pending.clear()
-        w.eof = true
-        return w.decode_pending()
-    }
+    if w.status >= 300 && now >= w.request_deadline { return w.unreadable_error() }
     let deadline = http.read_deadline(now, std.num.max(1, budget_ms))
+    if w.status != 200 { deadline = std.num.min(deadline, w.request_deadline) }
+    let event = w.poll_once(deadline, write_deadline)
+    if w.status >= 300 && !w.eof && event is .Failure { .. } {
+        // Even a parseable prefix may be truncated. Never infer an error
+        // code, handover or retry decision from an incomplete response.
+        return w.unreadable_error()
+    }
+    move event
+}
+
+priv fn SessionWire.unreadable_error(w: SessionWire) -> SessionEvent {
+    .Failure { error: s2.errors.from_http_response(w.context, w.status, ""), retry_after_ms: retry_after(w.headers) }
+}
+
+priv fn SessionWire.poll_once(mut w: SessionWire, deadline: u64, write_deadline: Option<f64>) -> SessionEvent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
     let id = w.id
     let polled = match move w.socket.take() {
         .Some(socket) => {
@@ -228,7 +249,7 @@ pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = 
             // before reading. Give writes the attempt deadline first.
             if write_deadline is .Some(until) {
                 let remaining = std.num.max(0.0, until - now_seconds())
-                if (try socket.flush(http.read_deadline(now, milliseconds(remaining)))) is .Err(fault) {
+                if (try socket.flush(http.read_deadline(std.sys.Clock.now(), milliseconds(remaining)))) is .Err(fault) {
                     http.H2Socket.close(move socket)
                     let error = match fault {
                         .Timeout {} => s2.errors.S2Error.TimeoutError { context: w.context.clone(), message: "session write timed out" },
@@ -246,7 +267,7 @@ pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = 
             if credit_failed { return .Failure { error: w.lost(false), retry_after_ms: .None } }
             move result
         },
-        .None => { sleep_until(wake, budget_ms); return .Pending },
+        .None => return .Pending,
     }
     match polled {
         .None | .Some(.Eof) => return .Failure { error: w.lost(false), retry_after_ms: .None },

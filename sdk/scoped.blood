@@ -157,7 +157,7 @@ priv fn ScopedProducer.run(writer: ScopedProducer, transport: std.sync.Mutex<s2.
             let now = s2.transport.now_seconds()
             let (closed, action, wake, write_deadline) = writer.inner.with { mut p =>
                 if writer.stopping() { p.abort() }
-                p.advance(now, jitter()) catch { error => p.fail_session(error) }
+                if !wire.receiving_error() { p.advance(now, jitter()) catch { error => p.fail_session(error) } }
                 (p.closed().is_some(), p.next_action(now), p.wake_at(), p.write_deadline())
             }
             // Selection and I/O are separate. Shutdown may have settled the
