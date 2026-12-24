@@ -170,7 +170,7 @@ All read methods share one cursor, so you can switch between them freely:
 - `poll_event(ms)` and `poll_batch_event(ms)` return a buffered event or run one transport step (useful in loops doing other work; keep network I/O off UI threads since connects and writes can take longer than `ms`).
 - `state()` returns the next sequence number, last observed tail, and open/caught-up flags.
 - `close()` and `abort()` stop an open reader and discard unread records (further reads fail with `SessionClosedError` or `AbortedError`).
-- `reader.control()` creates a handle before reading so another task can call `control.close()` or `control.abort()` (release it with `s2.ReadControl.release()`).
+- `reader.control()` creates a handle before reading so another task can call `control.close()` or `control.abort()` (release it with `s2.ReadControl.release(move control)`).
 
 See [`examples/streaming.blood`](examples/streaming.blood) for a complete runnable example.
 
