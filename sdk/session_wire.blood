@@ -13,6 +13,7 @@ pub linear struct SessionWire {
     priv offset: u64 = 0,
     priv eof: bool = false,
     priv status: u16 = 0,
+    priv read_idle: bool = false,
     priv request_deadline: u64 = 0,
     priv timeouts: Option<(f64, f64)> = .None,
     priv headers: http.ClientHeaders = http.ClientHeaders.new(),
@@ -36,6 +37,14 @@ pub fn SessionWire.client_is_closed(w: SessionWire) -> bool { closed(w.flag) }
 /// After non-2xx headers the wire owns the request deadline. Expiry
 /// preserves the known status instead of failing the attempt as a timeout.
 pub fn SessionWire.receiving_error(w: SessionWire) -> bool { w.status >= 300 && w.socket.is_some() }
+
+/// Once response headers arrive, poll for any buffered frames before
+/// expiring a heartbeat wait, even if the previous pull was canceled.
+pub fn SessionWire.has_response(w: SessionWire) -> bool { w.status != 0 && w.socket.is_some() }
+
+/// A pending step may have consumed part of a frame. Only a read wait
+/// timeout establishes that the transport has no more input ready.
+pub fn SessionWire.read_idle(w: SessionWire) -> bool { w.read_idle }
 
 pub fn SessionWire.set_timeouts(mut w: SessionWire, connection: f64, request: f64) {
     w.timeouts = .Some((connection, request))
@@ -216,6 +225,7 @@ pub fn sleep_until(wake: Option<f64>, budget_ms: u64) needs { std.sys.Clock } {
 pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = .None, write_deadline: Option<f64> = .None) -> SessionEvent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
+    w.read_idle = false
     if w.socket.is_none() {
         sleep_until(wake, budget_ms)
         return .Pending
@@ -226,6 +236,10 @@ pub fn SessionWire.poll(mut w: SessionWire, budget_ms: u64, wake: Option<f64> = 
     if w.status >= 300 && now >= w.request_deadline { return w.unreadable_error() }
     let deadline = http.read_deadline(now, std.num.max(1, budget_ms))
     if w.status != 200 { deadline = std.num.min(deadline, w.request_deadline) }
+    else if w.context.read_only && write_deadline is .Some(until) {
+        let remaining = milliseconds(std.num.max(0.0, until - now_seconds()))
+        deadline = std.num.min(deadline, http.read_deadline(now, std.num.max(1, remaining)))
+    }
     let event = w.poll_once(deadline, write_deadline)
     if w.status >= 300 && !w.eof && event is .Failure { .. } {
         // Even a parseable prefix may be truncated. Never infer an error
@@ -249,7 +263,13 @@ priv fn SessionWire.poll_once(mut w: SessionWire, deadline: u64, write_deadline:
             // before reading. Give writes the attempt deadline first.
             if write_deadline is .Some(until) {
                 let remaining = std.num.max(0.0, until - now_seconds())
-                if (try socket.flush(http.read_deadline(std.sys.Clock.now(), milliseconds(remaining)))) is .Err(fault) {
+                // After a canceled read, the heartbeat deadline may already
+                // have elapsed. Flush flow-control credit before probing the
+                // input queue. A zero deadline would fail even a ready socket.
+                let limit = if w.status == 200 && w.context.read_only {
+                    std.num.max(1, milliseconds(remaining))
+                } else { milliseconds(remaining) }
+                if (try socket.flush(http.read_deadline(std.sys.Clock.now(), limit))) is .Err(fault) {
                     http.H2Socket.close(move socket)
                     let error = match fault {
                         .Timeout {} => s2.errors.S2Error.TimeoutError { context: w.context.clone(), message: "session write timed out" },
@@ -269,6 +289,7 @@ priv fn SessionWire.poll_once(mut w: SessionWire, deadline: u64, write_deadline:
         },
         .None => return .Pending,
     }
+    w.read_idle = polled is .Some(.Timeout)
     match polled {
         .None | .Some(.Eof) => return .Failure { error: w.lost(false), retry_after_ms: .None },
         .Some(.Event(event)) => match event {

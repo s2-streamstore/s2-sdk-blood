@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- On a resumed read, check waiting HTTP/2 frames before reporting a heartbeat timeout. Canceling a poll leaves the original deadline in effect.
 - Preserve a received HTTP error status when a streaming error body times out or is cut short. Discard incomplete bodies even if the prefix looks like valid error JSON.
 - Fix a race where a short `with_producer` callback could lose an accepted write when the thread leaving the scope ran the queued worker.
 - Drain manually driven producers and append sessions with `close()`, interrupt them with `abort()`, and inspect `state()` directly. Both writers support `flush()`.

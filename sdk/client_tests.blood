@@ -673,3 +673,101 @@ test "HTTP2 sessions keep the server status when an error body stalls or ends ab
         }
     }
 }
+
+@derive(Copy)
+priv enum DuringPause { SplitHeartbeat, CleanEnd, Silence }
+
+priv fn paused_peer(move peer: std.os.Fd, mode: DuringPause, paused: std.sync.WaitFlag, ready: std.sync.WaitFlag) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, s2.errors.S2Error }
+{
+    let sock = http.H2Socket.accept(move peer, http.H2Config.streaming())?
+    defer http.H2Socket.close(move sock)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 4000)
+    let .Some(.Headers { stream, .. }) = sock.next_stream(deadline)? else { return false }
+    sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "s2s/proto")], false)?
+    let batch = s2.proto.ReadBatch { records: [], tail: .Some(pos(0)) }
+    let frame = s2.s2s.encode(s2.proto.encode_read_batch(batch), .None, false)?
+    sock.send_data(stream, frame, false)?
+    sock.flush(deadline)?
+    if !paused.wait_timeout(2_000_000_000) { return false }
+    match mode {
+        .SplitHeartbeat => {
+            sock.send_data(stream, frame[0..2], false)?
+            sock.send_data(stream, frame[2..frame.len()], false)?
+        },
+        .CleanEnd => sock.send_data(stream, [], true)?,
+        .Silence => (),
+    }
+    sock.flush(deadline)?
+    ready.notify_all()
+    let _ = sock.next_stream(deadline) ?? .None
+    true
+}
+
+priv fn paused_reader(port: u16, mode: DuringPause, paused: std.sync.WaitFlag, ready: std.sync.WaitFlag) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    try {
+        let origin = "http://127.0.0.1:$port"
+        let settings = s2.retry.ClientSettings { retry: .{ max_attempts: 1 } }
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.new(origin, origin)?, settings)?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let reader = stream.read_session(s2.read_session.Query.from_seq_num(0, .{ wait: .Some(1) }))?
+        defer s2.LiveReadSession.release(move reader)
+        if !(reader.next_event()? is .Some(.Heartbeat(_))) { return .Err("missing first heartbeat") }
+        if !(reader.poll_event(1)? is .Pending) { return .Err("expected a canceled wait") }
+        paused.notify_all()
+        if !ready.wait_timeout(2_000_000_000) { return .Err("stalled peer") }
+        // Advance only this client's clock. The socket and the peer are real.
+        let later = std.sys.Clock.now() + 21_000_000_000
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.nanos(later))
+            std.sys.Clock.Test.set_step(std.time.nanos(20_000))
+            for _ in 0..8 {
+                let step = try reader.poll_batch_event(1)
+                if step is .Ok(.Pending) { continue }
+                let correct = match mode {
+                    .SplitHeartbeat => step is .Ok(.Ready(.Heartbeat(_))) && reader.state().is_open,
+                    .CleanEnd => step is .Ok(.Done) && !reader.state().is_open,
+                    .Silence => step is .Err(.TimeoutError { .. }) && !reader.state().is_open,
+                }
+                if correct { return .Ok(true) }
+                let wanted = match mode { .SplitHeartbeat => "heartbeat", .CleanEnd => "clean end", .Silence => "timeout" }
+                if step is .Err(error) { return .Err("expected $wanted, got ${error.message()}") }
+                return .Err("unexpected result while waiting for $wanted")
+            }
+        }
+        .Err("no decision after deadline")
+    } catch { error => .Err(error.message()) }
+}
+
+// spec: r1 R6b, R6d, T7d, T8
+test "a canceled heartbeat wait keeps its deadline but checks buffered input first" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        for mode in [DuringPause.SplitHeartbeat, DuringPause.CleanEnd, DuringPause.Silence] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            let paused = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move paused)
+            let ready = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move ready)
+            scope {
+                let client: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork { paused_reader(port, mode, paused, ready) }
+                let served = match move accept_peer(listener) {
+                    .Some(peer) => paused_peer(move peer, mode, paused, ready) ?? false,
+                    .None => false,
+                }
+                let result = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client)
+                if result is .Ok(.Err(message)) { std.sys.Stdio.write_out("$message\n")? }
+                assert served
+                assert result is .Ok(.Ok(true))
+            }
+        }
+    }
+}
