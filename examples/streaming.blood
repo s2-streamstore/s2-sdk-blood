@@ -1,20 +1,21 @@
 namespace examples.streaming
 
 priv fn produce(stream: s2.S2Stream)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    let producer = stream.producer()?
-    defer s2.LiveProducer.release(move producer)
-
-    let first = producer.submit(s2.records.AppendRecord.new(b"one".to_vec())?)?
-    let second = producer.submit(s2.records.AppendRecord.new(b"two".to_vec())?)?
-    producer.flush()?
-    let a = producer.wait(first)?
-    let b = producer.wait(second)?
-    if a.seq_num != 0 || b.seq_num != 1 {
-        fail s2.errors.validation("streaming", "expected sequence numbers 0 and 1")
-    }
+    stream.with_producer() { producer =>
+        let first = producer.submit(s2.records.AppendRecord.new(b"one".to_vec())?)?
+        let second = producer.submit(s2.records.AppendRecord.new(b"two".to_vec())?)?
+        producer.flush()?
+        let a = producer.wait(first)?
+        let b = producer.wait(second)?
+        let _ = producer.forget(first)
+        let _ = producer.forget(second)
+        if a.seq_num != 0 || b.seq_num != 1 {
+            fail s2.errors.validation("streaming", "expected sequence numbers 0 and 1")
+        }
+    }?
 }
 
 priv fn catch_up(stream: s2.S2Stream)
@@ -39,7 +40,7 @@ priv fn catch_up(stream: s2.S2Stream)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup,
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         try {
             let client = s2.S2Client.from_env()?

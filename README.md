@@ -22,6 +22,11 @@ HTTP/2 and codecs for the `s2.v1` protobuf messages.
 The SDK targets [S2 SDK Specification, Revision 1 (Draft)](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md).
 See [known limitations](#known-limitations) and the [changelog](CHANGELOG.md).
 
+Try [Afterimage](https://github.com/s2-streamstore/afterimage), a native Blood
+pixel canvas built on this SDK. Draw in two windows, rewind the stream, and
+fork an earlier frame into a new stream. Its `./demo` script starts S2 Lite
+and both windows on macOS.
+
 ## Quick start with S2 Lite
 
 Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
@@ -104,21 +109,109 @@ pub fn main() fails { s2.errors.S2Error } {
 }
 ```
 
-## Streaming
+## Discover and provision resources
 
-A producer batches records. `submit` waits for capacity and returns a ticket.
-`flush` sends the partial batch and waits for all accepted records. Collect
-each ticket once with `wait`, in any order, to get its sequence number and
-release the stored result. For batches you build yourself, use
-`stream.append_session()` with the same `submit` and `wait` pattern.
+Page through matching streams without loading the full list into memory. A
+listing borrows its client or basin and fetches the first page on `next()`.
 
 ```blood
-let producer = stream.producer()?
-defer s2.LiveProducer.release(move producer)
-let ticket = producer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
-producer.flush()?
-let ack = producer.wait(ticket)?
+let rooms = basin.list_all_streams(s2.types.ListOptions { prefix: .Some("afterimage/") })
+while rooms.next()? is .Some(info) {
+    std.sys.Stdio.write_out("${info.name}\n")?
+}
 ```
+
+The client also exposes `list_all_basins()`, `list_all_access_tokens()`, and
+`list_all_network_policies()`. Pass `true` as the second argument to the basin
+or stream listing to include resources awaiting deletion. A page error ends
+iteration. Use `list_streams()` and the other single-page methods when you
+want to manage the cursor yourself.
+
+`client.ensure_basin()` and `basin.ensure_stream()` create a resource or
+replace its configuration. **Omitted settings revert to their defaults.**
+Use `reconfigure_basin()` or `reconfigure_stream()` to change specific fields.
+An ensure call returns `info` and the last attempt's `result` (`.Created`,
+`.Updated`, or `.Noop`).
+
+Use `client.list_locations()` and `client.get_default_location()` to inspect
+placement options. `client.set_default_location(name)` affects new basins for
+the whole account.
+
+## Dates and metrics
+
+Use `std.time.Timestamp` for management dates and metrics. Stream record
+timestamps and positions stay in integer milliseconds.
+
+```blood
+let start = s2.dates.parse_datetime("2026-01-01T00:00:00Z")?
+let window = s2.types.MetricsOptions { start: .Some(start) }
+let metrics = client.account_metrics(.ActiveBasins, window)?
+for metric in metrics.values {
+    if metric is .Gauge(gauge) {
+        for point in gauge.values {
+            let when = std.time.format_rfc3339(point.timestamp)
+            std.sys.Stdio.write_out("$when ${point.value}\n")?
+        }
+    }
+}
+```
+
+Metrics queries floor dates to whole Unix seconds in the range `0..=4294967295`.
+Use `s2.dates.from_metrics_seconds(seconds)` to migrate an existing `u32`.
+Blood represents dates as signed nanoseconds since the Unix epoch, spanning
+part of 1677 through part of 2262. An invalid input to `parse_datetime` fails
+with `ValidationError`. A response date outside that range or needing more
+than nanosecond precision fails with `ProtocolError`.
+
+## Streaming
+
+Use `stream.with_producer()` to batch writes while your code does other work.
+Provide `std.tasks.Tasks = std.tasks.PoolTasks` alongside `std.sys.Host`.
+The worker sends batches when full or when linger expires. It processes
+acknowledgments and frees capacity even while the caller is idle.
+
+```blood
+let ack = stream.with_producer() { producer =>
+    let ticket = producer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
+    let ack = producer.wait(ticket)?
+    let _ = producer.forget(ticket)
+    move ack
+}?
+```
+
+`submit` waits for capacity. Inspect tickets in any order. Repeated calls to
+`wait(ticket)` return the same result, including on failure. Call
+`forget(ticket)` when you no longer need the result. It returns `false` for
+pending or unknown tickets. A long-lived producer retains settled results
+until you forget them or release the producer.
+
+Use `flush()` to send the partial batch
+and wait for all records accepted so far. Leaving the scope drains accepted
+writes, including when the callback fails. The callback error takes precedence
+over a drain error. Cancellation and client shutdown abort pending work.
+
+For manual control, use `stream.producer()` for records or
+`stream.append_session()` for prepared batches. They make progress during
+`drive()`, `wait()`, `flush()`, `close()`, and submissions waiting for space.
+Inspect `state()` for pending bytes, acknowledgments, and the terminal error.
+
+```blood
+let writer = stream.producer()?
+defer s2.LiveProducer.release(move writer)
+let ticket = writer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
+writer.close()?
+let ack = writer.wait(ticket)?
+```
+
+`flush()` waits for accepted work and leaves the writer open. `close()`
+stops accepting writes and drains the queue. Repeated closes preserve the
+first result. `abort()` ends the request immediately. An in-flight write
+may have reached S2. Always release the handle, even after close or abort.
+Releasing alone discards pending work.
+
+Start at a sequence number with `Query.from_seq_num(n)`, a timestamp in
+milliseconds with `Query.from_timestamp(ms)`, or the current tail with
+`Query.from_tail()`. Use `Query.from_tail(10)` to include the last ten records.
 
 `next_record()` and `next_batch()` block for data and share a cursor. Pass
 `.UntilCaughtUp` to stop at the observed tail. You can then follow new writes
@@ -135,9 +228,48 @@ while reader.next_record(.UntilCaughtUp)? is .Some(record) {
 let next = reader.next_record()?
 ```
 
-Sessions perform I/O during calls. For integration with an event loop, use
-`drive()` and the underlying state machine. Finish a manual pull and collect
-its item before switching to a blocking read. See the
+To observe heartbeats while waiting for writes, use `next_event()` or
+`next_batch_event()` on the same reader. A heartbeat carries the tail position
+and leaves your count and byte limits unchanged. Switching views keeps every
+unread record. Inspect `reader.state()` for the next sequence number, last
+observed tail, and whether the reader is open or caught up.
+
+```blood
+if reader.next_event()? is .Some(event) {
+    match event {
+        .Record(record) => std.sys.Stdio.eprintln("Record ${record.position.seq_num}"),
+        .Heartbeat(tail) => std.sys.Stdio.eprintln("Tail ${tail.seq_num}"),
+    }
+}
+```
+
+`reader.close()` discards buffered records and ends the request. Further
+normal reads fail with `SessionClosedError`. Use `reader.abort()` to signal
+`AbortedError` instead. When already caught up, `.UntilCaughtUp` still
+returns `.None` immediately, even after shutdown. Keep the deferred
+`release` in either case.
+
+For a worker that alternates reads with other work, use `poll_event()` or
+`poll_batch_event()`. Each call consumes a buffered event or takes one
+transport step. `.Pending` leaves the next event available to any read view.
+
+```blood
+match reader.poll_batch_event(5)? {
+    .Pending => (),
+    .Ready(.Heartbeat(tail)) => std.sys.Stdio.eprintln("Tail ${tail.seq_num}"),
+    .Ready(.Batch(batch)) => std.sys.Stdio.eprintln("Read ${batch.records.len()} records"),
+    .Done => std.sys.Stdio.eprintln("Read complete"),
+}
+```
+
+The argument is a socket polling interval in milliseconds. Connecting and
+writing can take longer, so keep network work off the UI thread. On a scoped
+producer, `writer.try_wait(ticket)?` returns the settled acknowledgment or
+`.None` while the worker is still sending. On a manual producer or append session, call
+`drive()` to make progress between checks.
+
+For lower-level control use `drive()` and the underlying state machine.
+Finish a manual pull and collect its item before switching views. See the
 [streaming example](examples/streaming.blood) for a runnable program.
 
 ## Tests and conformance
@@ -195,8 +327,11 @@ sessions. It runs when `S2_ACCOUNT_ENDPOINT` is set and `S2_ACCESS_TOKEN` is
 
 - Blood 0.0.19 is pre-alpha; its TLS and cryptography are unaudited. Do not use
   this transport in production.
-- Producers need the caller to drive I/O. After submitting records, call
-  `flush()`, wait on a ticket, or keep calling `drive()` to make progress.
+- `with_producer` starts a parked task on scope entry. The first request
+  opens when a batch is ready. A blocked connection attempt can delay scope exit.
+  If the task pool runs the fork inline at startup, the scope fails before
+  calling your code. A queued worker that first runs during scope exit drains
+  accepted records on the joining thread.
 - Streaming opens an HTTP/2 connection per attempt rather than using a
   client-owned pool.
 - `client.close()` sets a shared shutdown flag. It rejects new operations but

@@ -23,41 +23,61 @@ priv fn check_record(value: s2.records.SequencedRecord, seq: u64, body: str, nam
         std.bytes.eq(value.headers[0].value, header), "record headers differ")?
 }
 
+// spec: r1 A4c, A6, A7, A8a, A9
 priv fn append_live(stream: s2.S2Stream)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
     let live = stream.append_session()?
     defer s2.LiveAppendSession.release(move live)
-    let first = live.session.submit(batch("append-a", 2)?, s2.transport.now_seconds())
-    let second = live.session.submit(batch("append-b", 3)?, s2.transport.now_seconds())
-    live.session.close()
-    let deadline = std.sys.Clock.now() + 8_000_000_000
-    while std.sys.Clock.now() < deadline && live.session.closed().is_none() { live.drive() }
-    let .Some(result) = live.session.closed() else { fail s2.errors.validation("s2-lite integration", "append session timed out") }
-    if result is .Err(error) { fail error.clone() }
-    let .Some(.Ok(a)) = live.session.take_outcome(first) else { fail s2.errors.validation("s2-lite integration", "missing first append ack") }
-    let .Some(.Ok(b)) = live.session.take_outcome(second) else { fail s2.errors.validation("s2-lite integration", "missing second append ack") }
+    let first = live.submit(batch("append-a", 2)?)?
+    let waiting = live.state()
+    require(waiting.status is .Open && waiting.unacked_batches == 1 && waiting.unacked_bytes > 0, "pending batch state")?
+    live.flush()?
+    require(live.state().acked_batches == 1 && live.state().unacked_bytes == 0, "append flush")?
+    let second = live.submit(batch("append-b", 3)?)?
+    live.close()?
+    live.abort()
+    live.close()?
+    live.flush()?
+    let done = live.state()
+    require(done.status is .Closed && done.failure.is_none() && done.acked_records == 2 && done.unacked_records == 0, "append close")?
+    require(done.last_ack is .Some(last) && last.end is .Some(next) && next.seq_num == 4, "last ack before close returns")?
+    require((try live.submit(batch("late", 4)?)) is .Err(.SessionClosedError { .. }), "append after close")?
+    let a = live.wait(first)?
+    let b = live.wait(second)?
     require(a.start is .Some(start) && start.seq_num == 2, "first append ack")?
     require(b.end is .Some(end) && end.seq_num == 4, "second append ack")?
 }
 
+// spec: r1 A4c, A5a, A6, A7, A8a, A8b, A9
 priv fn produce_live(stream: s2.S2Stream)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
     let live = stream.producer(s2.records.BatchingConfig { match_seq_num: .Some(4), fencing_token: .Some("lite-fence"), linger: 1.0 })?
     defer s2.LiveProducer.release(move live)
-    let now = s2.transport.now_seconds()
-    let first = live.producer.submit(record("produce-a")?, now)
-    let second = live.producer.submit(record("produce-b")?, now)
-    let cut = live.producer.flush(now)?
-    let deadline = std.sys.Clock.now() + 8_000_000_000
-    while std.sys.Clock.now() < deadline && live.producer.flushed(cut).is_none() { live.drive()? }
-    let .Some(result) = live.producer.flushed(cut) else { fail s2.errors.validation("s2-lite integration", "producer flush timed out") }
-    if result is .Err(error) { fail error.clone() }
-    require(live.producer.take_outcome(first) is .Some(.Ok(a)) && a.seq_num == 4, "first producer ack")?
-    require(live.producer.take_outcome(second) is .Some(.Ok(b)) && b.seq_num == 5, "second producer ack")?
+    let first = live.submit(record("produce-a")?)?
+    let second = live.submit(record("produce-b")?)?
+    let pending = live.state()
+    require(pending.unacked_records == 2 && pending.unacked_batches == 0 && pending.unacked_bytes > 0, "lingering producer state")?
+    live.close()?
+    live.abort()
+    live.close()?
+    live.flush()?
+    let done = live.state()
+    require(done.status is .Closed && done.acked_batches == 1 && done.acked_records == 2 && done.unacked_bytes == 0, "producer drain")?
+    require(live.wait(first)?.seq_num == 4 && live.wait(second)?.seq_num == 5, "tickets after close")?
+    require((try live.submit(record("late")?)) is .Err(.SessionClosedError { .. }), "submit after close")?
+    let stale = stream.producer(.{ match_seq_num: .Some(4), fencing_token: .Some("lite-fence"), linger: 10.0 })?
+    defer s2.LiveProducer.release(move stale)
+    let ticket = stale.submit(record("wrong position")?)?
+    require((try stale.close()) is .Err(.SeqNumMismatchError { assignable_seq_num: 6, .. }), "close reports original rejection")?
+    stale.abort()
+    require((try stale.close()) is .Err(.SeqNumMismatchError { assignable_seq_num: 6, .. }), "close after failure")?
+    require((try stale.flush()) is .Err(.SeqNumMismatchError { assignable_seq_num: 6, .. }), "flush after failure")?
+    require((try stale.wait(ticket)) is .Err(.SeqNumMismatchError { assignable_seq_num: 6, .. }), "rejected ticket")?
+    require(stale.state().status is .Failed && stale.state().unacked_records == 0, "failed producer state")?
 }
 
 priv fn read_live(stream: s2.S2Stream)
@@ -94,7 +114,7 @@ priv fn read_live(stream: s2.S2Stream)
 }
 
 priv fn exercise()
-    needs { std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.tasks.Tasks, std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { s2.errors.S2Error }
 {
     let client = s2.S2Client.from_env()?
@@ -112,6 +132,12 @@ priv fn exercise()
     let basins = client.list_basins(s2.types.ListOptions { prefix: .Some(name.clone()) })?
     require(basins.basins.len() == 1 && basins.basins[0].name == name, "list_basins did not return created basin")?
     let _ = client.get_basin_config(name)?
+    // spec: r1 M2
+    let configured = client.ensure_basin(name, s2.types.EnsureBasinRequest {
+        config: .Some(s2.types.BasinConfig { create_stream_on_read: .Some(true) }),
+    })?
+    require(configured.info.name == name && !(configured.result is .Created), "ensure_basin replaced the wrong basin")?
+    require(client.get_basin_config(name)?.create_stream_on_read == .Some(true), "ensure_basin did not set the configured value")?
     let basin = client.basin(name)?
     defer s2.S2Basin.release(move basin)
     let events = "events"
@@ -121,7 +147,17 @@ priv fn exercise()
     require(info.name == events, "create_stream returned a different stream")?
     let streams = basin.list_streams()?
     require(streams.streams.len() == 1 && streams.streams[0].name == events, "list_streams did not return created stream")?
-    let _ = basin.get_stream_config(events)?
+    let cfg = s2.types.StreamConfig { retention_policy: .Some(.Age(86400)) }
+    let ensured = basin.ensure_stream(events, cfg)?
+    require(ensured.info.name == events && !(ensured.result is .Created), "ensure_stream did not update the stream")?
+    require(basin.get_stream_config(events)?.retention_policy is .Some(.Age(86400)), "ensure_stream did not set retention")?
+    // spec: r1 D5
+    let zero = s2.types.StreamConfig { retention_policy: .Some(.Age(0)) }
+    let invalid = (try basin.ensure_stream(events, zero)).err()
+    require(invalid is .Some(.ServerError(server)) && server.status == 422, "expected service validation of zero retention age")?
+    // spec: r1 M7
+    let listing = basin.list_all_streams(s2.types.ListOptions { prefix: .Some("ev") })
+    require(listing.next()? is .Some(entry) && entry.name == events && listing.next()?.is_none(), "list_all_streams returned the wrong streams")?
     let stream = basin.stream(events)?
     defer s2.S2Stream.release(move stream)
     require(stream.check_tail()?.seq_num == 0, "new stream tail not zero")?
@@ -153,10 +189,95 @@ priv fn exercise()
     require(limited.next_record()?.is_some() && !limited.session.is_open(), "count ends the reader")?
     require(limited.session.next_action(s2.transport.now_seconds()).is_none(), "read left a pending reset")?
     follow_after_catch_up(stream)?
+    // spec: r1 A3, A4a, A6, A8, C12
+    let idle_ack = stream.with_producer(.{ linger: 0.01, fencing_token: .Some("lite-fence") }) { writer =>
+        let ticket = writer.submit(record("idle")?)?
+        std.sys.Clock.sleep(std.time.nanos(500_000_000))
+        let state = writer.state()
+        require(state.acked_records == 1 && state.unacked_bytes == 0, "missing idle ack")?
+        let .Some(ack) = writer.try_wait(ticket)? else { fail s2.errors.validation("idle ticket", "ack still pending") }
+        require(writer.wait(ticket)?.seq_num == ack.seq_num, "scoped outcome must be stable")?
+        require(writer.forget(ticket) && !writer.forget(ticket), "scoped ticket release")?
+        require((try writer.try_wait(ticket)) is .Err(.ValidationError { .. }), "forgotten ticket should be unavailable")?
+        move ack
+    }?
+    require(idle_ack.seq_num == 9, "idle ticket")?
+    require(stream.check_tail()?.seq_num == 10, "idle producer tail")?
+    stream.with_producer(.{ linger: 10.0, fencing_token: .Some("lite-fence") }) { writer =>
+        let ticket = writer.submit(record("drain")?)?
+        require(writer.try_wait(ticket)?.is_none(), "unflushed producer ticket should be pending")?
+        require(!writer.forget(ticket), "pending producer ticket must be retained")?
+    }?
+    require(stream.check_tail()?.seq_num == 11, "normal exit did not drain")?
+    let result = try stream.with_producer(.{ linger: 10.0, fencing_token: .Some("lite-fence") }) { writer =>
+        let _ = writer.submit(record("drain on error")?)?
+        require(false, "application failure")?
+    }
+    require(result is .Err(error) && error.message() == "s2-lite integration: application failure", "application error lost")?
+    require(stream.check_tail()?.seq_num == 12, "error exit did not drain")?
+    let rejected = try stream.with_producer(.{ fencing_token: .Some("wrong") }) { writer =>
+        let _ = writer.submit(record("wrong fence")?)?
+    }
+    require(rejected.is_err(), "drain failure lost")?
+    let both = try stream.with_producer(.{ linger: 10.0, fencing_token: .Some("wrong") }) { writer =>
+        let _ = writer.submit(record("wrong fence")?)?
+        require(false, "callback failed")?
+    }
+    require(both is .Err(error) && error.message() == "s2-lite integration: callback failed", "drain masked callback")?
+    scope {
+        let token = std.tasks.scope_token()
+        let cancelled = try stream.with_producer(.{ linger: 10.0 }) { writer =>
+            let ticket = writer.submit(record("cancel")?)?
+            std.tasks.CancelToken.cancel(token)
+            require((try writer.wait(ticket)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "cancelled ticket")?
+        }
+        require(cancelled is .Err(.AbortedError { .. }), "cancelled producer")?
+    }
+    let other = s2.S2Client.from_env()?
+    defer s2.S2Client.release(move other)
+    let other_basin = other.basin(name)?
+    defer s2.S2Basin.release(move other_basin)
+    let other_stream = other_basin.stream(events)?
+    defer s2.S2Stream.release(move other_stream)
+    let closed = try other_stream.with_producer(.{ linger: 10.0 }) { writer =>
+        let first = writer.submit(record("one")?)?
+        let second = writer.submit(record("two")?)?
+        // spec: r1 C12, A8c, A6
+        other.close()
+        require((try writer.try_wait(first)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "first ticket")?
+        require((try writer.wait(first)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "repeat aborted ticket")?
+        require((try writer.wait(second)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "second ticket")?
+    }
+    require(closed is .Err(.AbortedError { .. }), "closed client")?
+    drain_short_scopes(stream)?
     basin.delete_stream(events)?
     stream_deleted = true
     client.delete_basin(name)?
     basin_deleted = true
+}
+
+// spec: r1 A3, A5a, A8a
+// No sleeps, waits or flushes in the callback. A fast return can make the
+// thread joining the worker run it for the first time. Check the server's
+// tail too, since the application error takes precedence over drain errors.
+priv fn drain_short_scopes(stream: s2.S2Stream)
+    needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { s2.errors.S2Error }
+{
+    let start = stream.check_tail()?.seq_num
+    let count: u64 = 32
+    for i in 0..count {
+        let result = try stream.with_producer(.{
+            linger: 10.0, fencing_token: .Some("lite-fence"), match_seq_num: .Some(start + i),
+        }) { writer =>
+            let _ = writer.submit(record("short-$i")?)?
+            if i % 2 == 0 { require(false, "application failure")? }
+        }
+        if i % 2 == 0 {
+            require(result is .Err(error) && error.message() == "s2-lite integration: application failure", "application error lost")?
+        } else if result is .Err(error) { fail error.clone() }
+    }
+    require(stream.check_tail()?.seq_num == start + count, "short producer scope lost a record")?
 }
 
 // spec: A4, R6a, R8. Switch views, catch up twice and resume on the same session.
@@ -166,32 +287,54 @@ priv fn follow_after_catch_up(stream: s2.S2Stream)
 {
     let reader = stream.read_session(s2.read_session.Query.from_seq_num(4))?
     defer s2.LiveReadSession.release(move reader)
-    require(reader.next_record()? is .Some(first) && first.position.seq_num == 4, "first record")?
+    require(reader.next_event()? is .Some(.Record(first)) && first.position.seq_num == 4, "first record event")?
     require(reader.next_batch(.UntilCaughtUp)? is .Some(rest) && rest.records.len() == 1 &&
         rest.records[0].position.seq_num == 5, "batch after first record")?
     require(reader.next_record(.UntilCaughtUp)?.is_none(), "caught up record view")?
     require(reader.next_batch(.UntilCaughtUp)?.is_none(), "caught up batch view")?
+    // spec: r1 R6b, R6d, R7a, R7d
+    let quiet = reader.poll_event(1)?
+    require(quiet is .Pending || quiet is .Ready(.Heartbeat(_)), "quiet follow should have no records")?
+    require(reader.state().is_open && reader.state().next_seq_num == .Some(6), "quiet poll moved the cursor")?
 
     let writer = stream.append_session(.Some(.{ max_unacked_batches: 1 }))?
     defer s2.LiveAppendSession.release(move writer)
     let a = writer.submit(batch("after-a", 6)?)?
+    require(writer.try_wait(a)?.is_none(), "unflushed append ticket should be pending")?
+    require(!writer.forget(a), "pending append ticket must be retained")?
     let b = writer.submit(batch("after-b", 7)?)?
     require(writer.wait(b)?.start is .Some(second) && second.seq_num == 7, "second ticket")?
-    require(writer.wait(a)?.start is .Some(first) && first.seq_num == 6, "first ticket")?
-    require((try writer.wait(a)).is_err(), "ticket was already collected")?
-    require(reader.next_record()? is .Some(next) && next.position.seq_num == 6, "follow after catch-up")?
+    require(writer.try_wait(a)? is .Some(ack) && ack.start is .Some(first) && first.seq_num == 6, "first ticket")?
+    // spec: r1 A6
+    require(writer.wait(a)?.start is .Some(first) && first.seq_num == 6, "repeat append outcome")?
+    require(writer.forget(a) && (try writer.wait(a)).is_err(), "forgotten append ticket")?
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let step = reader.poll_event(3)?
+        if step is .Ready(.Record(next)) {
+            require(next.position.seq_num == 6, "follow after catch-up")?
+            break
+        }
+    }
+    require(reader.state().next_seq_num == .Some(7), "poll did not resume after a quiet period")?
+    require(reader.next_record()? is .Some(next) && next.position.seq_num == 7, "blocking read after polling")?
+    reader.close()
+    require(!reader.state().is_open && (try reader.next_batch_event()) is .Err(.SessionClosedError { .. }), "closed reader")?
+    require((try reader.poll_event()) is .Err(.SessionClosedError { .. }), "closed poll")?
 
     let producer = stream.producer(.{ max_batch_bytes: 16, fencing_token: .Some("lite-fence") })?
     defer s2.LiveProducer.release(move producer)
     let oversized = s2.records.AppendRecord.new(b"too large".to_vec())?
     require((try producer.submit(move oversized)).is_err(), "oversized submission")?
     let ticket = producer.submit(s2.records.AppendRecord.new(b"ok".to_vec())?)?
+    require(producer.try_wait(ticket)?.is_none(), "unflushed manual producer ticket should be pending")?
     require(producer.wait(ticket)?.seq_num == 8, "wait drives linger without an explicit flush")?
-    require((try producer.wait(ticket)).is_err(), "duplicate producer wait")?
+    require(producer.try_wait(ticket)? is .Some(ack) && ack.seq_num == 8, "repeat producer outcome")?
+    require(producer.forget(ticket) && (try producer.wait(ticket)).is_err(), "forgotten producer ticket")?
 }
 
 priv fn run_if_configured(configured: bool) -> bool
-    needs { std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.tasks.Tasks, std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { s2.errors.S2Error }
 {
     if !configured { return false }
@@ -200,7 +343,7 @@ priv fn run_if_configured(configured: bool) -> bool
 }
 
 test "live s2-lite management, unary operations and HTTP/2 sessions" {
-    provide { std.sys.Host, http.DnsLookup,
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) }
     {
         let configured = std.sys.Env.var("S2_ACCOUNT_ENDPOINT").is_some() && std.sys.Env.var("S2_ACCESS_TOKEN") == .Some("ignored")
@@ -210,5 +353,18 @@ test "live s2-lite management, unary operations and HTTP/2 sessions" {
         } }
         assert ran == configured
         if ran { std.sys.Stdio.write_out("s2-lite live integration exercised\n")? }
+    }
+}
+
+test "inline producer fork fails before calling the body" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Host, http.DnsLookup } {
+        let client = s2.S2Client.new("ignored")?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("inline-test")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let result = try stream.with_producer() { writer => writer.state() }
+        assert result is .Err(error) && error.message() == "with_producer: requires an available worker thread"
     }
 }

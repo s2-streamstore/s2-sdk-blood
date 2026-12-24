@@ -102,11 +102,11 @@ priv fn param(mut path: str, key: str, value: str) {
     path = out
 }
 
-priv fn metrics_path(base: str, set: str, options: s2.types.MetricsOptions) -> str {
+priv fn metrics_path(base: str, set: str, options: s2.types.MetricsOptions) -> str fails { s2.errors.S2Error } {
     let path = base.clone()
     param(mut path, "set", set)
-    if options.start is .Some(n) { param(mut path, "start", "$n") }
-    if options.end is .Some(n) { param(mut path, "end", "$n") }
+    if options.start is .Some(t) { param(mut path, "start", "${s2.dates.metrics_seconds(t)?}") }
+    if options.end is .Some(t) { param(mut path, "end", "${s2.dates.metrics_seconds(t)?}") }
     if options.interval is .Some(v) {
         let name = match v { .Minute => "minute", .Hour => "hour", .Day => "day", .Unknown(raw) => raw.clone() }
         param(mut path, "interval", name)
@@ -176,6 +176,29 @@ pub fn S2Client.create_basin(c: S2Client, request: s2.types.CreateBasinRequest) 
     c.call_json<s2.types.BasinInfo>(c.route(), .Post, "/basins", context("create_basin", false), .Some(std.json.encode(request)), .Repeatable, true)?
 }
 
+priv fn ensure_output<T: std.Json>(response: http.ClientResponse, ctx: s2.errors.Context)
+    -> s2.types.EnsureOutput<T> fails { s2.errors.S2Error }
+{
+    let result: s2.types.ProvisionResult = match response.headers.get("s2-provision-result") {
+        .Some("created") => .Created,
+        .Some("updated") => .Updated,
+        .Some("noop") => .Noop,
+        _ => if response.status == 201 { .Created } else { .Updated },
+    }
+    s2.types.EnsureOutput<T> { info: s2.transport.json<T>(response, ctx)?, result }
+}
+
+/// Create a basin or replace its configuration. Omitted settings revert to defaults.
+/// Use reconfigure_basin for a partial change.
+pub fn S2Client.ensure_basin(c: S2Client, name: str, request: s2.types.EnsureBasinRequest = s2.types.EnsureBasinRequest {})
+    -> s2.types.EnsureOutput<s2.types.BasinInfo> needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+{
+    if request.config is .Some(config) && config.default_stream_config is .Some(stream) { stream.validate()? }
+    let ctx = s2.errors.Context { operation: "ensure_basin", basin: .Some(name.clone()) }
+    let response = c.call(c.route(), .Put, basin_path(name)?, ctx, .Some(std.json.encode(request)))?
+    ensure_output<s2.types.BasinInfo>(response, ctx)?
+}
+
 pub fn S2Client.get_basin_config(c: S2Client, name: str) -> s2.types.BasinConfig needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     c.call_json<s2.types.BasinConfig>(c.route(), .Get, basin_path(name)?, context("get_basin_config", true))?
 }
@@ -192,6 +215,18 @@ pub fn S2Client.delete_basin(c: S2Client, name: str) needs { http.Client, std.sy
 pub fn S2Basin.create_stream(b: S2Basin, request: s2.types.CreateStreamRequest) -> s2.types.StreamInfo needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     if request.config is .Some(config) { config.validate()? }
     b.client.call_json<s2.types.StreamInfo>(b.route, .Post, "/streams", b.context("create_stream", false), .Some(std.json.encode(request)), .Repeatable, true)?
+}
+
+/// Create a stream or replace its configuration. Omitted settings revert to defaults.
+/// Use reconfigure_stream for a partial change.
+pub fn S2Basin.ensure_stream(b: S2Basin, name: str, config: s2.types.StreamConfig = s2.types.StreamConfig {})
+    -> s2.types.EnsureOutput<s2.types.StreamInfo> needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+{
+    config.validate()?
+    let ctx = b.context("ensure_stream", false)
+    ctx.stream = .Some(name.clone())
+    let response = b.client.call(b.route, .Put, stream_path(name), ctx, .Some(std.json.encode(config)))?
+    ensure_output<s2.types.StreamInfo>(response, ctx)?
 }
 
 pub fn S2Basin.get_stream_config(b: S2Basin, name: str) -> s2.types.StreamConfig needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
@@ -233,21 +268,46 @@ pub fn S2Client.delete_network_policy(c: S2Client, id: str) needs { http.Client,
     let _ = c.call(c.route(), .Delete, "/network-policies/${segment(id)}", context("delete_network_policy", false), .None, .Repeatable, false, .Some("network_policy_not_found"))?
 }
 
-pub fn S2Client.account_metrics(c: S2Client, set: s2.types.AccountMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}, token_ids: [str] = []) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
-    let path = metrics_path("/metrics", set.wire(), options)
+/// List the locations available to this account.
+pub fn S2Client.list_locations(c: S2Client) -> Vec<s2.types.LocationInfo>
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+{
+    c.call_json<Vec<s2.types.LocationInfo>>(c.route(), .Get, "/locations", context("list_locations", true))?
+}
+
+/// Return the default location for new basins.
+pub fn S2Client.get_default_location(c: S2Client) -> s2.types.LocationInfo
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+{
+    c.call_json<s2.types.LocationInfo>(c.route(), .Get, "/locations/default", context("get_default_location", true))?
+}
+
+/// Change the account's default location for new basins.
+pub fn S2Client.set_default_location(c: S2Client, name: str) -> s2.types.LocationInfo
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+{
+    c.call_json<s2.types.LocationInfo>(c.route(), .Put, "/locations/default", context("set_default_location", false), .Some(std.json.encode(name)))?
+}
+
+// A named array can supply the default view on Blood 0.0.19. A literal []
+// at a [str] parameter fails to compile when the caller omits the argument.
+priv const NO_TOKEN_IDS: [str; 0] = []
+
+pub fn S2Client.account_metrics(c: S2Client, set: s2.types.AccountMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}, token_ids: [str] = NO_TOKEN_IDS) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let path = metrics_path("/metrics", set.wire(), options)?
     for id in token_ids { param(mut path, "token_id", id) }
     c.call_json<s2.types.MetricSetResponse>(c.route(), .Get, path, context("account_metrics", true))?
 }
 
 pub fn S2Client.basin_metrics(c: S2Client, basin: str, set: s2.types.BasinMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let _ = s2.names.BasinName.new(basin)?
-    let path = metrics_path("/metrics/$basin", set.wire(), options)
+    let path = metrics_path("/metrics/$basin", set.wire(), options)?
     c.call_json<s2.types.MetricSetResponse>(c.route(), .Get, path, context("basin_metrics", true))?
 }
 
 pub fn S2Client.stream_metrics(c: S2Client, basin: str, stream: str, set: s2.types.StreamMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let _ = s2.names.BasinName.new(basin)?
-    let path = metrics_path("/metrics/$basin/${segment(stream)}", set.wire(), options)
+    let path = metrics_path("/metrics/$basin/${segment(stream)}", set.wire(), options)?
     c.call_json<s2.types.MetricSetResponse>(c.route(), .Get, path, context("stream_metrics", true))?
 }
 
@@ -451,7 +511,8 @@ pub fn LiveAppendSession.drive(mut live: LiveAppendSession, budget_ms: u64 = 20)
         }
         if !(action is .Send(_)) { return }
     }
-    let event = live.wire.poll(budget_ms, live.session.wake_at())
+    let deadline = live.session.wake_at()
+    let event = live.wire.poll(budget_ms, deadline, deadline)
     let now = s2.transport.now_seconds()
     match event {
         .Established => live.session.establish(now),
@@ -486,20 +547,30 @@ pub fn LiveProducer.drive(mut live: LiveProducer, budget_ms: u64 = 20) needs { s
         }
         if !(action is .Send(_)) { return }
     }
-    let event = live.wire.poll(budget_ms, live.producer.wake_at())
+    let event = live.wire.poll(budget_ms, live.producer.wake_at(), live.producer.write_deadline())
     let now = s2.transport.now_seconds()
+    if producer_event(mut live.producer, live.wire, event, now) { live.wire.reset() }
+}
+
+// Return whether the caller must reset the transport after releasing producer state.
+priv fn producer_event(mut producer: s2.producer.Producer, wire: s2.transport.SessionWire, event: s2.transport.SessionEvent, now: f64)
+    -> bool needs { std.sys.Random }
+{
     match event {
-        .Established => live.producer.establish(now),
+        .Established => { producer.establish(now); false },
         .Message(message) => match (try s2.proto.decode_append_ack(message.payload)) {
-            .Ok(ack) => live.producer.ack(ack, message.reconnect_advised, now),
+            .Ok(ack) => { producer.ack(ack, message.reconnect_advised, now); false },
             .Err(_) => {
-                live.wire.reset()
-                live.producer.attempt_error(live.wire.bad_message(), now, jitter(), .None)
+                producer.attempt_error(wire.bad_message(), now, jitter(), .None)
+                true
             },
         },
-        .End(end) => { live.wire.reset(); live.producer.response_end(end, now, jitter()) },
-        .Failure { error, retry_after_ms } => { live.wire.reset(); live.producer.attempt_error(error, now, jitter(), retry_after_ms) },
-        .Pending => (),
+        .End(end) => { producer.response_end(end, now, jitter()); true },
+        .Failure { error, retry_after_ms } => {
+            producer.attempt_error(error, now, jitter(), retry_after_ms)
+            true
+        },
+        .Pending => false,
     }
 }
 
@@ -518,10 +589,10 @@ pub fn LiveReadSession.drive(mut live: LiveReadSession, budget_ms: u64 = 20) nee
     }
 }
 
-priv fn LiveReadSession.drive_once(mut live: LiveReadSession, now: f64, budget_ms: u64)
+priv fn LiveReadSession.drive_once(mut live: LiveReadSession, started: f64, budget_ms: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    if live.session.next_action(now) is .Some(action) {
+    if live.session.next_action(started) is .Some(action) {
         match action {
             .Open { request, attempt, query, .. } => {
                 live.request = request
@@ -541,7 +612,7 @@ priv fn LiveReadSession.drive_once(mut live: LiveReadSession, now: f64, budget_m
         s2.transport.sleep_until(live.session.wake_at(), budget_ms)
         return
     }
-    let event = live.wire.poll(budget_ms)
+    let event = live.wire.poll(budget_ms, .None, live.session.wake_at())
     let now = s2.transport.now_seconds()
     let request = live.request
     match event {
