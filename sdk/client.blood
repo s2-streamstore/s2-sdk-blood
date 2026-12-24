@@ -469,6 +469,7 @@ pub linear struct LiveProducer {
 pub linear struct LiveReadSession {
     pub session: s2.read_session.ReadSession,
     priv wire: s2.transport.SessionWire,
+    priv stop: Option<std.sync.Shared<std.sync.Atomic<u8>>> = .None,
     priv request: u64 = 0,
     priv reading: bool = false,
 }
@@ -589,15 +590,16 @@ pub fn LiveProducer.drive(mut live: LiveProducer, budget_ms: u64 = 20) needs { s
 
 pub fn LiveReadSession.drive(mut live: LiveReadSession, budget_ms: u64 = 20) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     live.wire.resume()
-    defer live.wire.park()
-    if live.wire.client_is_closed() {
-        live.session.client_closed()
-        live.wire.reset()
-        return
+    defer {
+        live.wire.park()
+        // A control can stop the reader while the socket is in our hands.
+        let _ = observe_stop(mut live)
     }
+    if observe_stop(mut live) { return }
     let now = s2.transport.now_seconds()
     if !live.wire.has_response() { live.session.advance(now, jitter()) }
-    live.drive_once(now, budget_ms)
+    let step = if live.stop.is_some() { std.num.min(20, budget_ms) } else { budget_ms }
+    live.drive_once(now, step)
     // A batch may end the attempt while the caller still has records to consume.
     while live.session.has_pending_actions() {
         live.drive_once(now, 0)
@@ -611,7 +613,9 @@ priv fn LiveReadSession.drive_once(mut live: LiveReadSession, started: f64, budg
         match action {
             .Open { request, attempt, query, .. } => {
                 live.request = request
-                match (try live.wire.open(.Get, .Some(query.clone()), attempt)) {
+                let result = try live.wire.open(.Get, .Some(query.clone()), attempt)
+                if observe_stop(mut live) { return }
+                match result {
                     .Ok(_) => { live.session.connected(request, s2.transport.now_seconds()); live.reading = true },
                     .Err(error) => live.session.attempt_error(request, error, s2.transport.now_seconds(), jitter(), .None),
                 }
@@ -628,12 +632,7 @@ priv fn LiveReadSession.drive_once(mut live: LiveReadSession, started: f64, budg
         return
     }
     let event = live.wire.poll(budget_ms, .None, live.session.wake_at())
-    if live.wire.client_is_closed() {
-        live.session.client_closed()
-        live.reading = false
-        live.wire.reset()
-        return
-    }
+    if observe_stop(mut live) { return }
     let now = s2.transport.now_seconds()
     let request = live.request
     match event {
@@ -641,6 +640,7 @@ priv fn LiveReadSession.drive_once(mut live: LiveReadSession, started: f64, budg
         .Message(message) => {
             live.reading = false
             let decoded = try s2.proto.decode_read_batch(message.payload)
+            if observe_stop(mut live) { return }
             match move decoded {
                 .Ok(batch) => { let _ = live.session.receive(request, move batch, message.reconnect_advised, now) },
                 .Err(_) => {
@@ -676,6 +676,7 @@ pub fn LiveProducer.release(move live: LiveProducer) needs { std.sys.Net, std.sy
 }
 
 pub fn LiveReadSession.release(move live: LiveReadSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let LiveReadSession { wire, session: _, .. } = move live
+    let LiveReadSession { wire, session: _, stop, .. } = move live
+    if move stop is .Some(signal) { std.sync.Shared.release_atomic(move signal) }
     s2.transport.SessionWire.release(move wire)
 }

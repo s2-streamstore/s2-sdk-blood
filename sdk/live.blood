@@ -240,14 +240,17 @@ pub enum ReadPoll<T> { Pending, Ready(T), Done }
 /// Return the read cursor and last seen tail without network I/O.
 pub fn LiveReadSession.state(live: LiveReadSession) -> s2.read_session.State {
     let state = live.session.state()
-    if live.wire.client_is_closed() { state.is_open = false }
+    if read_stop(live) != READING { state.is_open = false }
     state
 }
 
 /// Close the reader and discard unread records. Later reads fail with SessionClosedError,
 /// except UntilCaughtUp at an already observed tail, which returns None. Safe to call more than once.
 pub fn LiveReadSession.close(mut live: LiveReadSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if live.wire.client_is_closed() { live.session.client_closed() }
+    if live.stop is .Some(stop) {
+        signal_reader(stop, if live.wire.client_is_closed() { READ_ABORTED } else { READ_CLOSED })
+    }
+    if observe_stop(mut live) { return }
     live.session.close()
     live.reading = false
     live.wire.reset()
@@ -256,16 +259,18 @@ pub fn LiveReadSession.close(mut live: LiveReadSession) needs { std.sys.Net, std
 /// Abort the reader. Later reads fail with AbortedError, except UntilCaughtUp
 /// at an already observed tail, which returns None.
 pub fn LiveReadSession.abort(mut live: LiveReadSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if live.stop is .Some(stop) { signal_reader(stop, READ_ABORTED) }
+    if observe_stop(mut live) { return }
     live.session.abort()
     live.reading = false
     live.wire.reset()
 }
 
 priv fn LiveReadSession.begin(mut live: LiveReadSession, pull: s2.read_session.Pull, cancel: Option<view std.tasks.CancelSource>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { s2.errors.S2Error }
 {
-    if live.wire.client_is_closed() { live.drive() }
+    let _ = observe_stop(mut live)
     check_wait(live.wire.context, "next", cancel)?
     if !live.session.start_pull(pull) {
         fail s2.errors.validation("read", "another pull is pending or has an uncollected result")
@@ -278,6 +283,7 @@ priv fn LiveReadSession.pull(mut live: LiveReadSession, pull: s2.read_session.Pu
 {
     live.begin(pull, cancel)?
     loop {
+        let _ = observe_stop(mut live)
         if live.session.take_item() is .Some(item) {
             if live.session.has_pending_actions() { live.drive(0) }
             if item is .Error(error) { fail error.clone() }
@@ -300,9 +306,11 @@ priv fn LiveReadSession.poll_item(mut live: LiveReadSession, pull: s2.read_sessi
     fails { s2.errors.S2Error }
 {
     live.begin(pull, cancel)?
+    let _ = observe_stop(mut live)
     let item = live.session.take_item()
     if item.is_none() {
         live.drive(budget_ms)
+        let _ = observe_stop(mut live)
         item = live.session.take_item()
         if item.is_none() { let _ = live.session.cancel_pull() }
     }

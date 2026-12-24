@@ -451,6 +451,9 @@ priv fn read_live(port: u16, limit: str, reset: std.sync.WaitFlag) -> Result<boo
             batch.records[0].position.seq_num == 2 && batch.records[0].body == b"world".to_vec()) {
             return .Err("missing buffered record")
         }
+        let control = live.control()
+        defer s2.ReadControl.release(move control)
+        control.abort()
         .Ok(!live.state().is_open && live.state().is_caught_up && live.next_event()?.is_none() &&
             live.next_batch()?.is_none() && live.poll_event()? is .Done && live.poll_batch_event()? is .Done)
     } catch { error => .Err(error.message()) }
@@ -626,6 +629,9 @@ priv fn read_failure(port: u16) -> Result<bool, str>
         if !((try reader.next_record()) is .Err(.ServerError(e)) && e.status == 404) {
             return .Err("missing server error")
         }
+        let control = reader.control()
+        defer s2.ReadControl.release(move control)
+        control.close()
         reader.close()
         reader.close()
         reader.abort()
@@ -1002,7 +1008,7 @@ test "scoped writers pipeline two batches before the first ack and reset before 
 }
 
 // spec: r1 C12, R7, R9d, T10
-priv fn parked_reader(port: u16, closed: std.sync.WaitFlag) -> bool
+priv fn parked_reader(port: u16, closed: std.sync.WaitFlag, whole_client: bool) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
@@ -1016,17 +1022,28 @@ priv fn parked_reader(port: u16, closed: std.sync.WaitFlag) -> bool
     let reader = stream.read_session(s2.read_session.Query.from_seq_num(7))?
     defer s2.LiveReadSession.release(move reader)
     if !(reader.next_event()? is .Some(.Heartbeat(tail)) && tail.seq_num == 7) { return false }
-    client.close()
-    client.close()
+    if whole_client {
+        client.close()
+        client.close()
+    } else {
+        let first = reader.control()
+        defer s2.ReadControl.release(move first)
+        let second = reader.control()
+        defer s2.ReadControl.release(move second)
+        first.close()
+        second.abort()
+    }
     // No release, further pull or even a state check until the peer observes teardown.
     if !closed.wait_timeout(2_000_000_000) { return false }
     let state = reader.state()
     if state.is_open || state.next_seq_num != .Some(7) || !state.is_caught_up { return false }
+    if reader.next_record(.UntilCaughtUp)?.is_some() { return false }
     let result = try reader.next_record()
-    result is .Err(e) && e is .AbortedError { .. } && e.has_no_side_effects()
+    if whole_client { result is .Err(e) && e is .AbortedError { .. } && e.has_no_side_effects() }
+    else { result is .Err(.SessionClosedError { .. }) }
 }
 
-priv fn expect_parked_close(move peer: std.os.Fd) -> bool
+priv fn expect_parked_close(move peer: std.os.Fd, control: Option<view s2.ReadControl> = .None, abort: bool = false) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { http.FetchError, http.H2Error, s2.errors.S2Error }
 {
@@ -1038,28 +1055,112 @@ priv fn expect_parked_close(move peer: std.os.Fd) -> bool
     let batch = s2.proto.ReadBatch { records: [], tail: .Some(pos(7)) }
     sock.send_data(stream, s2.s2s.encode(s2.proto.encode_read_batch(batch), .None, false)?, false)?
     sock.flush(deadline)?
+    if control is .Some(stop) {
+        if abort { stop.abort(); stop.close() }
+        else { stop.close(); stop.abort() }
+    }
     let .Some(.Reset { stream: id, .. }) = sock.next_stream(deadline)? else { return false }
     id == stream
 }
 
-// spec: r1 C12, R7, R9d, T10
-test "closing a client tears down a parked reader before any further pull" {
+// spec: r1 C11, C12, R6c, R7, R8a, R9b, R9d, T10
+test "closing a client or control tears down a parked reader before any further pull" {
     provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer { std.sys.Net.close(move listener) ?? () }
         let port = std.sys.Net.local_port(listener)?
-        let closed = std.sync.WaitFlag.new()
-        defer std.sync.WaitFlag.close(move closed)
-        scope {
-            let client = fork { parked_reader(port, closed) ?? false }
-            let served = match move accept_peer(listener) {
-                .Some(peer) => expect_parked_close(move peer) ?? false,
-                .None => false,
+        for whole_client in [true, false] {
+            let closed = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move closed)
+            scope {
+                let client = fork { parked_reader(port, closed, whole_client) ?? false }
+                let served = match move accept_peer(listener) {
+                    .Some(peer) => expect_parked_close(move peer) ?? false,
+                    .None => false,
+                }
+                if served { closed.notify_all() }
+                let ok = std.tasks.Task.join_ok(move client)
+                assert served
+                assert ok
             }
-            if served { closed.notify_all() }
-            let ok = std.tasks.Task.join_ok(move client)
-            assert served
-            assert ok
         }
+    }
+}
+
+priv fn stop_pending_peer(listener: std.os.Fd, control: s2.ReadControl, abort: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match move accept_peer(listener) {
+        .Some(fd) => expect_parked_close(move fd, .Some(control), abort) ?? false,
+        .None => false,
+    }
+}
+
+// spec: r1 C11, R6c, R9b, R9d, T10
+test "reader control from another task stops a pending pull and preserves the first outcome" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        for abort in [true, false] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            let origin = "http://127.0.0.1:$port"
+            let settings = s2.retry.ClientSettings { retry: .{ max_attempts: 1 } }
+            let client = s2.S2Client.new("test", s2.endpoints.Endpoints.new(origin, origin)?, settings)?
+            defer s2.S2Client.release(move client)
+            let basin = client.basin("examples")?
+            defer s2.S2Basin.release(move basin)
+            let stream = basin.stream("events")?
+            defer s2.S2Stream.release(move stream)
+            let reader = stream.read_session(s2.read_session.Query.from_seq_num(7))?
+            defer s2.LiveReadSession.release(move reader)
+            let control = reader.control()
+            defer s2.ReadControl.release(move control)
+            scope {
+                // The peer can only signal once it sees the pending GET.
+                let peer = fork { stop_pending_peer(listener, control, abort) }
+                let first = try reader.next_record()
+                let reset = std.tasks.Task.join_ok(move peer)
+                assert reset
+                assert !reader.state().is_open
+                reader.abort()
+                reader.close()
+                let later = try reader.poll_batch_event()
+                if abort {
+                    assert first is .Err(e) && e is .AbortedError { .. } && e.has_no_side_effects()
+                    assert later is .Err(.AbortedError { .. })
+                } else {
+                    assert first is .Err(.SessionClosedError { .. })
+                    assert later is .Err(.SessionClosedError { .. })
+                }
+            }
+        }
+    }
+}
+
+// spec: r1 C12, R5, R9b, R9d
+test "a reader stopped before its first pull keeps the first reason across client shutdown" {
+    provide { http.LiteralLookup, std.sys.Host } {
+        let origin = "http://127.0.0.1:1"
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.new(origin, origin)?)?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let early = stream.read_session(s2.read_session.Query.from_seq_num(0))?
+        defer s2.LiveReadSession.release(move early)
+        let late = stream.read_session(s2.read_session.Query.from_seq_num(0))?
+        defer s2.LiveReadSession.release(move late)
+        let before = early.control()
+        defer s2.ReadControl.release(move before)
+        let after = late.control()
+        defer s2.ReadControl.release(move after)
+        before.close()
+        assert !early.state().is_open && late.state().is_open
+        client.close()
+        after.close()
+        assert !late.state().is_open
+        assert (try early.poll_event()) is .Err(.SessionClosedError { .. })
+        assert (try late.poll_event()) is .Err(.AbortedError { .. })
     }
 }

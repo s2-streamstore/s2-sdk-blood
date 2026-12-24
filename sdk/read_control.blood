@@ -1,0 +1,68 @@
+namespace s2
+
+priv const READING: u8 = 0
+priv const READ_CLOSED: u8 = 1
+priv const READ_ABORTED: u8 = 2
+
+/// Stop one reader from another task. Releasing the control leaves the reader open.
+pub struct ReadControl {
+    priv stop: std.sync.Shared<std.sync.Atomic<u8>>,
+    priv client: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv parked: s2.transport.ParkedControl,
+}
+
+pub fn LiveReadSession.control(mut live: LiveReadSession) -> ReadControl needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let signal = match move live.stop.take() {
+        .Some(existing) => move existing,
+        .None => std.sync.Shared.new_atomic(READING),
+    }
+    let stop = signal.share()
+    let saved: Option<std.sync.Shared<std.sync.Atomic<u8>>> = .Some(move signal)
+    std.mem.swap(mut live.stop, mut saved)
+    if move saved is .Some(old) { std.sync.Shared.release_atomic(move old) }
+    let parked = live.wire.control()
+    ReadControl { stop: move stop, client: live.wire.flag.share(), parked: move parked }
+}
+
+pub fn ReadControl.release(move c: ReadControl) {
+    let ReadControl { stop, client, parked } = move c
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move client)
+    s2.transport.ParkedControl.release(move parked)
+}
+
+priv fn signal_reader(stop: std.sync.Shared<std.sync.Atomic<u8>>, reason: u8) {
+    let _ = stop.with(|value| value.compare_exchange(READING, reason, .AcqRel, .Acquire))
+}
+
+/// Pending and later pulls report SessionClosedError.
+pub fn ReadControl.close(c: ReadControl) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    signal_reader(c.stop, if s2.transport.closed(c.client) { READ_ABORTED } else { READ_CLOSED })
+    c.parked.interrupt()
+}
+
+/// Pending and later pulls report AbortedError.
+pub fn ReadControl.abort(c: ReadControl) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    signal_reader(c.stop, READ_ABORTED)
+    c.parked.interrupt()
+}
+
+priv fn read_stop(live: LiveReadSession) -> u8 {
+    let client_closed = live.wire.client_is_closed()
+    if live.stop is .Some(stop) {
+        let reason = stop.with(|value| value.load(.Acquire))
+        if reason != READING { return reason }
+    }
+    if client_closed { READ_ABORTED } else { READING }
+}
+
+// Only the consumer can mutate the cursor. Check the signal before
+// collecting a staged item and on both sides of every transport step.
+priv fn observe_stop(mut live: LiveReadSession) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let reason = read_stop(live)
+    if reason == READING { return false }
+    if reason == READ_CLOSED { live.session.close() } else { live.session.abort() }
+    live.reading = false
+    live.wire.reset()
+    true
+}

@@ -64,10 +64,7 @@ pub fn Sessions.close(s: Sessions) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
     for entry in move entries {
         let Registration { receiver, .. } = move entry
         defer std.sync.Receiver.release(move receiver)
-        if receiver.try_recv() is .Ok(parked) {
-            let ParkedSocket { socket, stream } = move parked
-            reset_socket(move socket, stream, deadline)
-        }
+        interrupt_slot(receiver, deadline)
     }
 }
 
@@ -102,9 +99,8 @@ priv fn has_socket(w: SessionWire) -> bool {
     w.socket.is_some() || (w.parking is .Some(p) && p.slot.len() != 0)
 }
 
-pub fn SessionWire.park(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Some(socket) = move w.socket.take() else { return }
-    let parking = match move w.parking.take() {
+priv fn SessionWire.take_parking(mut w: SessionWire) -> Parking {
+    match move w.parking.take() {
         .Some(p) => move p,
         .None => {
             let slot = std.sync.Channel.new<ParkedSocket>(1)
@@ -112,10 +108,48 @@ pub fn SessionWire.park(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, s
             Parking { key, slot: move slot }
         },
     }
-    let sent = parking.slot.try_send(ParkedSocket { stream: w.id, socket: move socket })
+}
+
+priv fn SessionWire.put_parking(mut w: SessionWire, move parking: Parking) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let next: Option<Parking> = .Some(move parking)
     std.mem.swap(mut w.parking, mut next)
     if move next is .Some(old) { release_parking(move old, w.sessions) }
+}
+
+// Receivers compete for ownership of a parked socket. The driver, the
+// client and any individual reader controls can never reset it twice.
+pub struct ParkedControl {
+    priv receiver: std.sync.Receiver<ParkedSocket>,
+}
+
+pub fn SessionWire.control(mut w: SessionWire) -> ParkedControl needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let parking = w.take_parking()
+    let receiver = parking.slot.with_receiver { r => r.share() }
+    w.put_parking(move parking)
+    ParkedControl { receiver: move receiver }
+}
+
+priv fn interrupt_slot(receiver: std.sync.Receiver<ParkedSocket>, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if receiver.try_recv() is .Ok(parked) {
+        let ParkedSocket { socket, stream } = move parked
+        reset_socket(move socket, stream, deadline)
+    }
+}
+
+pub fn ParkedControl.interrupt(c: ParkedControl) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    interrupt_slot(c.receiver, http.read_deadline(std.sys.Clock.now(), 5))
+}
+
+pub fn ParkedControl.release(move c: ParkedControl) {
+    let ParkedControl { receiver } = move c
+    std.sync.Receiver.release(move receiver)
+}
+
+pub fn SessionWire.park(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(socket) = move w.socket.take() else { return }
+    let parking = w.take_parking()
+    let sent = parking.slot.try_send(ParkedSocket { stream: w.id, socket: move socket })
+    w.put_parking(move parking)
     match move sent {
         .Ok(()) => {
             // Shutdown can race with registration or with the handoff.
