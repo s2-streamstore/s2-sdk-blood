@@ -1,0 +1,57 @@
+namespace s2
+
+// The worker locks state for one transition at a time. Calling a driver method
+// never performs socket I/O. The two state machines own their own ticket types.
+priv struct Step {
+    closed: bool,
+    action: Option<s2.append_session.Action>,
+    wake: Option<f64>,
+    write_deadline: Option<f64>,
+}
+
+priv trait WriterEvents {
+    fn did_establish(mut w: Self, now: f64)
+    fn did_ack(mut w: Self, ack: s2.proto.AppendAck, advised: bool, now: f64)
+    fn did_fail(mut w: Self, error: s2.errors.S2Error, now: f64, random: f64, after: Option<u64>)
+    fn did_end(mut w: Self, end: s2.s2s.End, now: f64, random: f64)
+}
+
+impl WriterEvents for s2.append_session.AppendSession {
+    fn did_establish(mut w: Self, now: f64) { w.establish(now) }
+    fn did_ack(mut w: Self, ack: s2.proto.AppendAck, advised: bool, now: f64) { w.ack(ack, advised, now) }
+    fn did_fail(mut w: Self, error: s2.errors.S2Error, now: f64, random: f64, after: Option<u64>) {
+        w.attempt_error(error, now, random, after)
+    }
+    fn did_end(mut w: Self, end: s2.s2s.End, now: f64, random: f64) { w.response_end(end, now, random) }
+}
+
+impl WriterEvents for s2.producer.Producer {
+    fn did_establish(mut w: Self, now: f64) { w.establish(now) }
+    fn did_ack(mut w: Self, ack: s2.proto.AppendAck, advised: bool, now: f64) { w.ack(ack, advised, now) }
+    fn did_fail(mut w: Self, error: s2.errors.S2Error, now: f64, random: f64, after: Option<u64>) {
+        w.attempt_error(error, now, random, after)
+    }
+    fn did_end(mut w: Self, end: s2.s2s.End, now: f64, random: f64) { w.response_end(end, now, random) }
+}
+
+// Return whether the caller needs to reset the transport after releasing state.
+priv fn writer_event<W: WriterEvents>(mut writer: W, wire: s2.transport.SessionWire, event: s2.transport.SessionEvent, now: f64, random: f64)
+    -> bool
+{
+    match event {
+        .Established => { writer.did_establish(now); false },
+        .Message(message) => match (try s2.proto.decode_append_ack(message.payload)) {
+            .Ok(ack) => { writer.did_ack(ack, message.reconnect_advised, now); false },
+            .Err(_) => {
+                writer.did_fail(wire.bad_message(), now, random, .None)
+                true
+            },
+        },
+        .End(end) => { writer.did_end(end, now, random); true },
+        .Failure { error, retry_after_ms } => {
+            writer.did_fail(error, now, random, retry_after_ms)
+            true
+        },
+        .Pending => false,
+    }
+}

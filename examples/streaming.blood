@@ -16,6 +16,19 @@ priv fn produce(stream: s2.S2Stream)
             fail s2.errors.validation("streaming", "expected sequence numbers 0 and 1")
         }
     }?
+    // A prepared batch has one ticket and one acknowledgment for its full range.
+    stream.with_append_session() { writer =>
+        let batch = s2.records.AppendBatch.new([
+            s2.records.AppendRecord.new(b"three".to_vec())?,
+            s2.records.AppendRecord.new(b"four".to_vec())?,
+        ], .Some(2))?
+        let ticket = writer.submit(move batch)?
+        let ack = writer.wait(ticket)?
+        let _ = writer.forget(ticket)
+        if !(ack.start is .Some(start) && start.seq_num == 2 && ack.end is .Some(end) && end.seq_num == 4) {
+            fail s2.errors.validation("streaming", "expected the range [2, 4)")
+        }
+    }?
 }
 
 priv fn catch_up(stream: s2.S2Stream)
@@ -25,7 +38,7 @@ priv fn catch_up(stream: s2.S2Stream)
     let reader = stream.read_session(s2.read_session.Query.from_seq_num(0))?
     defer s2.LiveReadSession.release(move reader)
 
-    let expected: Vec<str> = ["one", "two"]
+    let expected: Vec<str> = ["one", "two", "three", "four"]
     let next: u64 = 0
     while reader.next_record(.UntilCaughtUp)? is .Some(record) {
         if next >= expected.len() || record.position.seq_num != next || !std.bytes.eq(record.body, expected[next]) {
@@ -36,7 +49,7 @@ priv fn catch_up(stream: s2.S2Stream)
         }
         next += 1
     }
-    if next != expected.len() { fail s2.errors.validation("streaming", "read session ended before both records") }
+    if next != expected.len() { fail s2.errors.validation("streaming", "read session ended before all four records") }
 }
 
 pub fn main() -> u8 {

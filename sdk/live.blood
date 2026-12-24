@@ -1,5 +1,16 @@
 namespace s2
 
+priv fn cancelled_wait(context: s2.errors.Context, operation: str) -> s2.errors.S2Error {
+    let ctx = context.clone()
+    ctx.operation = "${context.operation}.$operation"
+    ctx.attempts = 1
+    .AbortedError { context: move ctx }
+}
+
+priv fn check_wait(context: s2.errors.Context, operation: str) fails { s2.errors.S2Error } {
+    if std.tasks.scope_cancelled() { fail cancelled_wait(context, operation) }
+}
+
 priv fn settled(result: Result<(), s2.errors.S2Error>) fails { s2.errors.S2Error } {
     if result is .Err(error) { fail error.clone() }
 }

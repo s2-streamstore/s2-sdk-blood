@@ -250,6 +250,8 @@ priv fn exercise()
     }
     require(closed is .Err(.AbortedError { .. }), "closed client")?
     drain_short_scopes(stream)?
+    scoped_batches(stream)?
+    cancel_ticket_wait(stream)?
     basin.delete_stream(events)?
     stream_deleted = true
     client.delete_basin(name)?
@@ -359,4 +361,95 @@ test "live s2-lite management, unary operations and HTTP/2 sessions" {
             std.sys.Stdio.write_out("s2-lite live integration exercised\n")?
         }
     }
+}
+
+priv fn send_pair(writer: s2.ScopedAppendSession, name: str) -> u64
+    needs { std.sys.Clock } fails { s2.errors.S2Error }
+{
+    let input = s2.records.AppendBatch.new([record("$name-0")?, record("$name-1")?], .None, .Some("lite-fence"))?
+    writer.submit(move input)?
+}
+
+priv fn submit_concurrently(writer: s2.ScopedAppendSession) -> (u64, u64)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { s2.errors.S2Error }
+{
+    all { send_pair(writer, "left")?, send_pair(writer, "right")? }
+}
+
+// spec: r1 C11, A3, A3a, A4a, A6, A7, A8a
+priv fn scoped_batches(stream: s2.S2Stream)
+    needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { s2.errors.S2Error }
+{
+    let start = stream.check_tail()?.seq_num
+    stream.with_append_session(.Some(.{ max_unacked_batches: 1 })) { writer =>
+        let ticket = writer.submit(batch("idle batch", start)?)?
+        let until = std.sys.Clock.now() + 2_000_000_000
+        while writer.state().acked_records == 0 && std.sys.Clock.now() < until {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        require(writer.state().acked_records == 1 && writer.state().unacked_bytes == 0, "batch ack required a wait")?
+        require(writer.try_wait(ticket)? is .Some(ack) && ack.start is .Some(p) && p.seq_num == start, "wrong first batch position")?
+        // Both tasks share a writer. The accepted ticket order determines
+        // their stream positions even when one submit has to wait for space.
+        let (a, b) = submit_concurrently(writer)?
+        require(a != b, "concurrent submissions shared a ticket")?
+        let earlier = std.num.min(a, b)
+        let later = std.num.max(a, b)
+        let last = writer.wait(later)?
+        require(last.start is .Some(p) && p.seq_num == start + 3, "batch order")?
+        writer.flush()?
+        require(writer.state().acked_batches == 3 && writer.state().acked_records == 5, "batch flush")?
+        writer.close()?
+        writer.close()?
+        require(writer.state().status is .Closed && writer.state().unacked_batches == 0, "batch close")?
+        require(writer.wait(earlier)?.start is .Some(p) && p.seq_num == start + 1, "earlier ticket after close")?
+        require(writer.wait(later)?.end is .Some(end) && end.seq_num == start + 5, "repeated batch wait")?
+        require(writer.wait(ticket)?.start is .Some(p) && p.seq_num == start, "first batch after close")?
+        require(writer.forget(later) && !writer.forget(later) && (try writer.wait(later)) is .Err(.ValidationError { .. }), "batch forget")?
+        require((try writer.submit(batch("closed", start + 5)?)) is .Err(.SessionClosedError { .. }), "submit after close")?
+        writer.abort()
+    }?
+    require(stream.check_tail()?.seq_num == start + 5, "missing concurrent batches")?
+    let failed = try stream.with_append_session() { writer =>
+        let _ = writer.submit(batch("drain on callback failure", start + 5)?)?
+        require(false, "callback failed")?
+    }
+    require(failed is .Err(error) && error.message() == "s2-lite integration: callback failed", "callback error lost")?
+    require(stream.check_tail()?.seq_num == start + 6, "missing batch after callback failure")?
+    let rejected = try stream.with_append_session() { writer =>
+        let ticket = writer.submit(batch("stale", start)?)?
+        require((try writer.wait(ticket)) is .Err(.SeqNumMismatchError { .. }), "missing stale batch failure")?
+        require((try writer.try_wait(ticket)) is .Err(.SeqNumMismatchError { .. }), "lost stale batch failure")?
+        require((try writer.close()) is .Err(.SeqNumMismatchError { .. }), "close lost rejection")?
+    }
+    require(rejected is .Err(.SeqNumMismatchError { .. }), "scope exit lost rejection")?
+}
+
+// spec: r1 T8, A6
+priv fn cancel_inner_wait(writer: s2.ScopedProducer, ticket: u64)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { s2.errors.S2Error }
+{
+    scope {
+        let token = std.tasks.scope_token()
+        std.tasks.CancelToken.cancel(token)
+        require((try writer.wait(ticket)) is .Err(.AbortedError { context }) && context.operation == "producer.wait", "wait was not canceled")?
+        require((try writer.submit(record("canceled before acceptance")?)) is .Err(.AbortedError { .. }), "canceled submit was accepted")?
+        require(writer.state().status is .Open && !writer.forget(ticket) && writer.try_wait(ticket)?.is_none(), "inspection aborted the producer")?
+    }
+    require(writer.state().status is .Open && writer.try_wait(ticket)?.is_none(), "canceling a wait aborted the producer")?
+}
+
+priv fn cancel_ticket_wait(stream: s2.S2Stream)
+    needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { s2.errors.S2Error }
+{
+    let start = stream.check_tail()?.seq_num
+    stream.with_producer(.{ linger: 30.0, match_seq_num: .Some(start), fencing_token: .Some("lite-fence") }) { writer =>
+        let ticket = writer.submit(record("cancel only the wait")?)?
+        cancel_inner_wait(writer, ticket)?
+        writer.flush()?
+        require(writer.wait(ticket)?.seq_num == start, "ticket lost after cancellation")?
+    }?
+    require(stream.check_tail()?.seq_num == start + 1, "canceled wait lost or duplicated the write")?
 }

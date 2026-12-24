@@ -17,8 +17,8 @@ RULE = re.compile(r"\b[A-Z]\d+[a-z]?\b")
 # Tests establish evidence for parts of these rules. Keep known gaps visible
 # even when a rule has vectors or a tagged regression.
 GAPS = {
-    "A3": "Manual sessions need a driver. The scoped producer parks a task at scope entry.",
-    "C11": "Manually driven writers require exclusive access.",
+    "A3": "Manual sessions need a driver. Both scoped writers park a task at scope entry.",
+    "C11": "Manually driven writers still require exclusive access. Both scoped writers can be shared.",
     "C12": "Closing a client cannot interrupt every parked session or blocked unary attempt.",
     "C13": "Streaming opens a connection per attempt, with no client-owned HTTP/2 pool.",
     "T8": "Wait cancellation is not available across all public blocking calls.",

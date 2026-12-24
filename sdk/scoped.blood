@@ -4,7 +4,9 @@ namespace s2
 pub struct ScopedProducer {
     priv inner: std.sync.Mutex<s2.producer.Producer>,
     priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv context: s2.errors.Context,
     priv ready: std.sync.WaitFlag,
+    priv interrupted: std.sync.WaitFlag,
 }
 
 /// Drain accepted records on return or application failure. The application error takes precedence.
@@ -14,7 +16,8 @@ pub struct ScopedProducer {
     fails { s2.errors.S2Error, E }
 {
     let LiveProducer { producer, wire } = s.producer(batching, config)?
-    let writer = ScopedProducer { inner: std.sync.Mutex.new(move producer), flag: s.client.flag.share(), ready: std.sync.WaitFlag.new() }
+    let writer = ScopedProducer { inner: std.sync.Mutex.new(move producer), flag: s.client.flag.share(),
+        context: wire.context.clone(), ready: std.sync.WaitFlag.new(), interrupted: std.sync.WaitFlag.new() }
     defer ScopedProducer.release(move writer)
     // The fork borrows the linear wire exclusively. Callers only lock producer state.
     let transport = std.sync.Mutex.new(move wire)
@@ -22,11 +25,8 @@ pub struct ScopedProducer {
     let value = scope {
         let caller = std.perf.thread_id()
         let worker = fork {
-            // A fork that runs inline on entry would block the callback.
-            // PoolTasks can also run the queued worker in join_ok, after
-            // finish closed acceptance. In that case it must drain the
-            // accepted records, even when the callback returned an error.
-            if std.perf.thread_id() == caller && !(writer.state().status is .Closing) {
+            // A worker first run inline during join must drain accepted work.
+            if std.perf.thread_id() == caller && writer.state().status is .Open {
                 writer.inner.with { mut p =>
                     p.fail_session(s2.errors.validation("with_producer", "requires an available worker thread"))
                 }
@@ -35,7 +35,10 @@ pub struct ScopedProducer {
             }
         }
         defer std.tasks.Task.join_ok(move worker)
-        defer writer.finish()
+        defer {
+            if std.tasks.scope_cancelled() { writer.abort() }
+            else { writer.finish() }
+        }
         if writer.state().failure is .Some(error) { fail error }
         body(writer)?
     }
@@ -44,14 +47,15 @@ pub struct ScopedProducer {
 }
 
 priv fn ScopedProducer.release(move writer: ScopedProducer) {
-    let ScopedProducer { inner, ready, flag } = move writer
+    let ScopedProducer { inner, ready, interrupted, flag, .. } = move writer
     std.sync.Shared.release_atomic(move flag)
     std.sync.WaitFlag.close(move ready)
+    std.sync.WaitFlag.close(move interrupted)
     let _ = std.sync.Mutex.into_inner(move inner)
 }
 
 priv fn ScopedProducer.stopping(writer: ScopedProducer) -> bool {
-    s2.transport.closed(writer.flag) || std.tasks.scope_cancelled()
+    writer.interrupted.is_set() || s2.transport.closed(writer.flag)
 }
 
 priv fn ScopedProducer.finish(writer: ScopedProducer) needs { std.sys.Clock } {
@@ -76,7 +80,8 @@ pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.App
 {
     let (ticket, status) = writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
-        let id = p.submit(move record, s2.transport.now_seconds())
+        check_wait(writer.context, "submit")?
+        let id = p.submit(move record, s2.transport.now_seconds(), true)
         (id, p.take_submission(id))
     }
     if status is .Accepted && !writer.ready.is_set() { writer.ready.notify_all() }
@@ -84,9 +89,12 @@ pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.App
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
         status = writer.inner.with { mut p =>
             if writer.stopping() { p.abort() }
+            else if std.tasks.scope_cancelled() { let _ = p.cancel_submit(ticket, s2.transport.now_seconds()) }
+            else { p.resume_submit(ticket, s2.transport.now_seconds()) }
             p.take_submission(ticket)
         }
     }
+    if status is .Canceled { fail cancelled_wait(writer.context, "submit") }
     require_accepted(status)?
     ticket
 }
@@ -116,6 +124,7 @@ pub fn ScopedProducer.wait(writer: ScopedProducer, ticket: u64) -> s2.producer.R
 {
     loop {
         if writer.try_wait(ticket)? is .Some(ack) { return move ack }
+        check_wait(writer.context, "wait")?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
@@ -137,58 +146,322 @@ pub fn ScopedProducer.flush(writer: ScopedProducer)
             if outcome is .Err(error) { fail error }
             return
         }
+        check_wait(writer.context, "flush")?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
 
-priv fn ScopedProducer.abort(writer: ScopedProducer, mut wire: s2.transport.SessionWire)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-{
-    writer.inner.with { mut p => p.abort() }
-    wire.discard()
+/// Abort the writer. Already settled tickets retain their original outcomes.
+pub fn ScopedProducer.abort(writer: ScopedProducer) {
+    writer.interrupted.notify_all()
+    writer.inner.with { mut w => w.abort() }
+    writer.ready.notify_all()
+}
+
+/// Stop acceptance and wait for the outstanding acknowledgments.
+pub fn ScopedProducer.close(writer: ScopedProducer) needs { std.sys.Clock } fails { s2.errors.S2Error } {
+    writer.finish()
+    loop {
+        let state = writer.state()
+        if state.failure is .Some(error) { fail error }
+        if state.status is .Closed { return }
+        check_wait(writer.context, "close")?
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
 }
 
 priv fn ScopedProducer.run(writer: ScopedProducer, transport: std.sync.Mutex<s2.transport.SessionWire>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     let _ = writer.ready.wait_cancel(.None)
-    transport.with { mut wire =>
-        loop {
-            let now = s2.transport.now_seconds()
-            let (closed, action, wake, write_deadline) = writer.inner.with { mut p =>
-                if writer.stopping() { p.abort() }
-                if !wire.receiving_error() { p.advance(now, jitter()) catch { error => p.fail_session(error) } }
-                (p.closed().is_some(), p.next_action(now), p.wake_at(), p.write_deadline())
-            }
-            // Selection and I/O are separate. Shutdown may have settled the
-            // ticket since selection, or while send was buffering the frame.
-            if writer.stopping() { writer.abort(mut wire); return }
-            if closed { wire.reset(); return }
-            if action is .Some(next) {
-                let result = try apply_append(mut wire, next)
-                if writer.stopping() { writer.abort(mut wire); return }
-                if result is .Err(error) {
-                    wire.reset()
-                    writer.inner.with { mut p => p.attempt_error(error, s2.transport.now_seconds(), jitter(), .None) }
-                    continue
-                } else if result is .Ok(true) {
-                    writer.inner.with { mut p => p.connected(s2.transport.now_seconds()) }
+    transport.with { mut wire => run_writer(writer, mut wire) }
+}
+
+priv fn ScopedProducer.on_step(writer: ScopedProducer, now: f64, receiving_error: bool, random: f64) -> Step {
+    writer.inner.with { mut w =>
+        if writer.stopping() { w.abort() }
+        if !receiving_error { w.advance(now, random) catch { error => w.fail_session(error) } }
+        let action = w.next_action(now)
+        let wake = w.wake_at()
+        Step { closed: w.closed().is_some(), action: move action, wake, write_deadline: w.write_deadline() }
+    }
+}
+
+priv fn ScopedProducer.connected(writer: ScopedProducer, now: f64) {
+    writer.inner.with { mut w => w.connected(now) }
+}
+
+priv fn ScopedProducer.receive_event(writer: ScopedProducer, wire: s2.transport.SessionWire, event: s2.transport.SessionEvent, now: f64, random: f64)
+    -> bool
+{
+    writer.inner.with { mut w =>
+        if writer.stopping() { w.abort(); true }
+        else { writer_event(mut w, wire, event, now, random) }
+    }
+}
+
+impl ScopedDrive for ScopedProducer {
+    fn shutdown(writer: Self) -> bool { writer.stopping() || std.tasks.scope_cancelled() }
+    fn interrupt(writer: Self) { writer.abort() }
+    fn step(writer: Self, now: f64, receiving_error: bool, random: f64) -> Step { writer.on_step(now, receiving_error, random) }
+    fn did_connect(writer: Self, now: f64) { writer.connected(now) }
+    fn apply_event(writer: Self, wire: s2.transport.SessionWire, event: s2.transport.SessionEvent, now: f64, random: f64)
+        -> bool
+    { writer.receive_event(wire, event, now, random) }
+}
+
+/// A batch writer borrowed for the duration of a with_append_session call.
+pub struct ScopedAppendSession {
+    priv inner: std.sync.Mutex<s2.append_session.AppendSession>,
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv context: s2.errors.Context,
+    priv ready: std.sync.WaitFlag,
+    priv interrupted: std.sync.WaitFlag,
+}
+
+/// Drain accepted batches on return or application failure. The application error takes precedence.
+@inline pub fn S2Stream.with_append_session<T>(s: S2Stream,
+    config: Option<s2.append_session.Config> = .None, body: |ScopedAppendSession| -> T from { body } fails E)
+    -> T needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error, E }
+{
+    let LiveAppendSession { session, wire } = s.append_session(config)?
+    let writer = ScopedAppendSession { inner: std.sync.Mutex.new(move session), flag: s.client.flag.share(),
+        context: wire.context.clone(), ready: std.sync.WaitFlag.new(), interrupted: std.sync.WaitFlag.new() }
+    defer ScopedAppendSession.release(move writer)
+    // The fork borrows the linear wire exclusively. Callers only lock batch state.
+    let transport = std.sync.Mutex.new(move wire)
+    defer s2.transport.SessionWire.release(std.sync.Mutex.into_inner(move transport))
+    let value = scope {
+        let caller = std.perf.thread_id()
+        let worker = fork {
+            // A worker first run inline during join must drain accepted work.
+            if std.perf.thread_id() == caller && writer.state().status is .Open {
+                writer.inner.with { mut p =>
+                    p.fail_session(s2.errors.validation("with_append_session", "requires an available worker thread"))
                 }
-                if !(next is .Send(_)) { continue }
-            }
-            if wake.is_none() && action.is_none() {
-                std.sys.Clock.sleep(std.time.nanos(5_000_000))
-                continue
-            }
-            let event = wire.poll(5, wake, write_deadline)
-            if writer.stopping() { writer.abort(mut wire); return }
-            if !(event is .Pending) {
-                let reset = writer.inner.with { mut p =>
-                    if writer.stopping() { p.abort(); true }
-                    else { producer_event(mut p, wire, event, s2.transport.now_seconds()) }
-                }
-                if reset { wire.discard() }
+            } else {
+                writer.run(transport)
             }
         }
+        defer std.tasks.Task.join_ok(move worker)
+        defer {
+            if std.tasks.scope_cancelled() { writer.abort() }
+            else { writer.finish() }
+        }
+        if writer.state().failure is .Some(error) { fail error }
+        body(writer)?
+    }
+    if writer.state().failure is .Some(error) { fail error }
+    move value
+}
+
+priv fn ScopedAppendSession.release(move writer: ScopedAppendSession) {
+    let ScopedAppendSession { inner, ready, interrupted, flag, .. } = move writer
+    std.sync.Shared.release_atomic(move flag)
+    std.sync.WaitFlag.close(move ready)
+    std.sync.WaitFlag.close(move interrupted)
+    let _ = std.sync.Mutex.into_inner(move inner)
+}
+
+priv fn ScopedAppendSession.stopping(writer: ScopedAppendSession) -> bool {
+    writer.interrupted.is_set() || s2.transport.closed(writer.flag)
+}
+
+priv fn ScopedAppendSession.finish(writer: ScopedAppendSession) {
+    writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        else { p.close() }
+    }
+    writer.ready.notify_all()
+}
+
+/// Inspect acknowledgment and capacity counters without waiting on network I/O.
+pub fn ScopedAppendSession.state(writer: ScopedAppendSession) -> s2.append_session.State {
+    writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        p.state()
+    }
+}
+
+/// Accept a batch, waiting for capacity when necessary.
+pub fn ScopedAppendSession.submit(writer: ScopedAppendSession, move batch: s2.records.AppendBatch) -> u64
+    needs { std.sys.Clock } fails { s2.errors.S2Error }
+{
+    let (ticket, status) = writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        check_wait(writer.context, "submit")?
+        let id = p.submit(move batch, s2.transport.now_seconds(), true)
+        (id, p.take_submission(id))
+    }
+    if status is .Accepted && !writer.ready.is_set() { writer.ready.notify_all() }
+    while status is .Waiting {
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+        status = writer.inner.with { mut p =>
+            if writer.stopping() { p.abort() }
+            else if std.tasks.scope_cancelled() { let _ = p.cancel_submit(ticket, s2.transport.now_seconds()) }
+            else { p.resume_submit(ticket, s2.transport.now_seconds()) }
+            p.take_submission(ticket)
+        }
+    }
+    if status is .Canceled { fail cancelled_wait(writer.context, "submit") }
+    require_accepted(status)?
+    ticket
+}
+
+/// Inspect a ticket without waiting for the worker. None means it is still pending.
+pub fn ScopedAppendSession.try_wait(writer: ScopedAppendSession, ticket: u64) -> Option<s2.proto.AppendAck>
+    fails { s2.errors.S2Error }
+{
+    writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        require_accepted(p.submission(ticket))?
+        collect(p.outcome(ticket))?
+    }
+}
+
+/// Drop a settled ticket. Pending and unknown tickets are left alone and return false.
+pub fn ScopedAppendSession.forget(writer: ScopedAppendSession, ticket: u64) -> bool {
+    writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        p.take_outcome(ticket).is_some()
+    }
+}
+
+/// Wait for a ticket in any order. Repeated waits return the same outcome.
+pub fn ScopedAppendSession.wait(writer: ScopedAppendSession, ticket: u64) -> s2.proto.AppendAck
+    needs { std.sys.Clock } fails { s2.errors.S2Error }
+{
+    loop {
+        if writer.try_wait(ticket)? is .Some(ack) { return move ack }
+        check_wait(writer.context, "wait")?
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+}
+
+/// Wait for all batches accepted so far.
+pub fn ScopedAppendSession.flush(writer: ScopedAppendSession)
+    needs { std.sys.Clock } fails { s2.errors.S2Error }
+{
+    let cut = writer.inner.with { mut p =>
+        if writer.stopping() { p.abort() }
+        p.flush()
+    }
+    loop {
+        let result = writer.inner.with { mut p =>
+            if writer.stopping() { p.abort() }
+            p.flushed(cut)
+        }
+        if result is .Some(outcome) {
+            if outcome is .Err(error) { fail error }
+            return
+        }
+        check_wait(writer.context, "flush")?
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+}
+
+/// Abort the writer. Already settled tickets retain their original outcomes.
+pub fn ScopedAppendSession.abort(writer: ScopedAppendSession) {
+    writer.interrupted.notify_all()
+    writer.inner.with { mut w => w.abort() }
+    writer.ready.notify_all()
+}
+
+/// Stop acceptance and wait for the outstanding acknowledgments.
+pub fn ScopedAppendSession.close(writer: ScopedAppendSession) needs { std.sys.Clock } fails { s2.errors.S2Error } {
+    writer.finish()
+    loop {
+        let state = writer.state()
+        if state.failure is .Some(error) { fail error }
+        if state.status is .Closed { return }
+        check_wait(writer.context, "close")?
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+}
+
+priv fn ScopedAppendSession.run(writer: ScopedAppendSession, transport: std.sync.Mutex<s2.transport.SessionWire>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let _ = writer.ready.wait_cancel(.None)
+    transport.with { mut wire => run_writer(writer, mut wire) }
+}
+
+priv fn ScopedAppendSession.on_step(writer: ScopedAppendSession, now: f64, receiving_error: bool, random: f64) -> Step {
+    writer.inner.with { mut w =>
+        if writer.stopping() { w.abort() }
+        if !receiving_error { w.advance(now, random) }
+        let action = w.next_action(now)
+        let wake = w.wake_at()
+        Step { closed: w.closed().is_some(), action: move action, wake, write_deadline: wake }
+    }
+}
+
+priv fn ScopedAppendSession.connected(writer: ScopedAppendSession, now: f64) {
+    writer.inner.with { mut w => w.connected(now) }
+}
+
+priv fn ScopedAppendSession.receive_event(writer: ScopedAppendSession, wire: s2.transport.SessionWire, event: s2.transport.SessionEvent, now: f64, random: f64)
+    -> bool
+{
+    writer.inner.with { mut w =>
+        if writer.stopping() { w.abort(); true }
+        else { writer_event(mut w, wire, event, now, random) }
+    }
+}
+
+impl ScopedDrive for ScopedAppendSession {
+    fn shutdown(writer: Self) -> bool { writer.stopping() || std.tasks.scope_cancelled() }
+    fn interrupt(writer: Self) { writer.abort() }
+    fn step(writer: Self, now: f64, receiving_error: bool, random: f64) -> Step { writer.on_step(now, receiving_error, random) }
+    fn did_connect(writer: Self, now: f64) { writer.connected(now) }
+    fn apply_event(writer: Self, wire: s2.transport.SessionWire, event: s2.transport.SessionEvent, now: f64, random: f64)
+        -> bool
+    { writer.receive_event(wire, event, now, random) }
+}
+
+// Only the transport task and the owner at scope exit see the writer's
+// cancellation scope. Other callers may be inside independent child scopes.
+priv trait ScopedDrive {
+    fn shutdown(writer: Self) -> bool
+    fn interrupt(writer: Self)
+    fn step(writer: Self, now: f64, receiving_error: bool, random: f64) -> Step from {}
+    fn did_connect(writer: Self, now: f64)
+    fn apply_event(writer: Self, wire: s2.transport.SessionWire, event: s2.transport.SessionEvent, now: f64, random: f64) -> bool
+}
+
+// Every state lock is released before a potentially blocking transport operation.
+priv fn run_writer<W: ?Discard + ScopedDrive>(writer: W, mut wire: s2.transport.SessionWire)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    loop {
+        if writer.shutdown() { writer.interrupt(); wire.reset(); return }
+        let now = s2.transport.now_seconds()
+        let Step { closed, action, wake, write_deadline } = writer.step(now, wire.receiving_error(), jitter())
+        // Selection and I/O are separate. Shutdown may have settled the
+        // ticket since selection, or while send was buffering the frame.
+        if writer.shutdown() { writer.interrupt(); wire.reset(); return }
+        if closed { wire.reset(); return }
+        if action is .Some(next) {
+            let result = try apply_append(mut wire, next)
+            if writer.shutdown() { writer.interrupt(); wire.reset(); return }
+            if result is .Err(error) {
+                wire.reset()
+                let _ = writer.apply_event(wire, .Failure { error: error.clone(), retry_after_ms: .None }, s2.transport.now_seconds(), jitter())
+                continue
+            } else if result is .Ok(true) {
+                writer.did_connect(s2.transport.now_seconds())
+            }
+            if !(next is .Send(_)) { continue }
+        }
+        if wake.is_none() && action.is_none() {
+            std.sys.Clock.sleep(std.time.nanos(5_000_000))
+            continue
+        }
+        // Check for a response between sends without making later batches
+        // pay the idle poll interval while the peer is holding earlier acks.
+        let event = wire.poll(if action.is_some() { 1 } else { 5 }, wake, write_deadline)
+        if writer.shutdown() { writer.interrupt(); wire.reset(); return }
+        if !(event is .Pending) && writer.apply_event(wire, event, s2.transport.now_seconds(), jitter()) { wire.discard() }
     }
 }

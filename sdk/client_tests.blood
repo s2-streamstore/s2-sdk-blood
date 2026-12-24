@@ -659,7 +659,7 @@ test "a terminal HTTP2 read failure is reported only by iteration, even after re
 }
 
 @derive(Copy)
-priv enum SessionKind { Reader, Append, Producer, Scoped }
+priv enum SessionKind { Reader, Append, Producer, Scoped, ScopedBatches }
 
 priv fn request_failure(stream: s2.S2Stream, kind: SessionKind)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -682,6 +682,9 @@ priv fn request_failure(stream: s2.S2Stream, kind: SessionKind)
             defer s2.LiveProducer.release(move writer)
             let _ = writer.submit(s2.records.AppendRecord.new(b"data".to_vec())?)?
             writer.close()?
+        },
+        .ScopedBatches => {
+            let _ = stream.with_append_session() { writer => writer.submit(batch()?)? }?
         },
         .Scoped => {
             let _ = stream.with_producer() { writer =>
@@ -715,7 +718,7 @@ priv fn incomplete_response(port: u16, kind: SessionKind) -> Result<bool, str>
 test "HTTP2 sessions keep the server status when an error body stalls or ends abruptly" {
     provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
         for body in [ErrorBody.Stalled, ErrorBody.Interrupted] {
-            for kind in [SessionKind.Reader, SessionKind.Append, SessionKind.Producer, SessionKind.Scoped] {
+            for kind in [SessionKind.Reader, SessionKind.Append, SessionKind.Producer, SessionKind.Scoped, SessionKind.ScopedBatches] {
                 let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
                 defer { std.sys.Net.close(move listener) ?? () }
                 let port = std.sys.Net.local_port(listener)?
@@ -828,6 +831,134 @@ test "a canceled heartbeat wait keeps its deadline but checks buffered input fir
                 if result is .Ok(.Err(message)) { std.sys.Stdio.write_out("$message\n")? }
                 assert served
                 assert result is .Ok(.Ok(true))
+            }
+        }
+    }
+}
+
+// Neither batch may depend on the caller polling a ticket, or the peer
+// acknowledging the first. Keep both in flight until the client aborts.
+priv fn await_pipeline(move peer: std.os.Fd, received: std.sync.WaitFlag) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, proto.Error }
+{
+    let sock = http.H2Socket.accept(move peer, http.H2Config.streaming())?
+    defer http.H2Socket.close(move sock)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 3000)
+    let .Some(.Headers { stream, .. }) = sock.next_stream(deadline)? else { return false }
+    sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "s2s/proto")], false)?
+    let decoder = s2.s2s.Decoder.new(s2.errors.Context { operation: "pipeline" }, .None)
+    let count: u64 = 0
+    while count < 2 {
+        let .Some(.Data { bytes, .. }) = sock.next_stream(deadline)? else { return false }
+        sock.release_stream_capacity(stream, bytes.len())?
+        for message in decoder.push(bytes) {
+            let input = s2.proto.decode_append_input(message.payload)?
+            let expected = if count == 0 { "one" } else { "two" }
+            if input.records.len() != 1 || !std.bytes.eq(input.records[0].body, expected) { return false }
+            count += 1
+        }
+    }
+    received.notify_all()
+    let .Some(.Reset { stream: id, .. }) = sock.next_stream(deadline)? else { return false }
+    id == stream && count == 2
+}
+
+priv fn pipeline_check(value: bool) fails { s2.errors.S2Error } {
+    if !value { fail s2.errors.validation("pipeline", "unexpected session outcome") }
+}
+
+// spec: r1 A4c, A6, A7, A8a, T8
+priv fn cancel_batch_waits(writer: s2.ScopedAppendSession, ticket: u64)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { s2.errors.S2Error }
+{
+    let batch = s2.records.AppendBatch.new([s2.records.AppendRecord.new(b"never accepted".to_vec())?])?
+    scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork {
+            std.sys.Clock.sleep(std.time.nanos(15_000_000))
+            token.cancel()
+        }
+        defer std.tasks.Task.join_ok(move cancel)
+        let result = try writer.submit(move batch)
+        pipeline_check(result is .Err(.AbortedError { context }) && context.operation == "append_session.submit" &&
+            context.basin == .Some("examples") && context.stream == .Some("events"))?
+        pipeline_check(writer.state().status is .Open && writer.try_wait(ticket)?.is_none() && !writer.forget(ticket))?
+        pipeline_check((try writer.wait(ticket)) is .Err(.AbortedError { .. }))?
+        pipeline_check((try writer.flush()) is .Err(.AbortedError { .. }))?
+        pipeline_check(writer.state().status is .Open)?
+        pipeline_check((try writer.close()) is .Err(.AbortedError { .. }))?
+    }
+    let state = writer.state()
+    pipeline_check(state.status is .Closing && state.unacked_batches == 2 && writer.try_wait(ticket)?.is_none())?
+}
+
+priv fn pipeline_client(port: u16, producer: bool, close_client: bool, received: std.sync.WaitFlag, reset: std.sync.WaitFlag)
+    -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let origin = "http://127.0.0.1:$port"
+    let options = s2.retry.ClientSettings { compression: .None, retry: .{ max_attempts: 1 } }
+    let client = s2.S2Client.new("test", s2.endpoints.Endpoints.new(origin, origin)?, options)?
+    defer s2.S2Client.release(move client)
+    let basin = client.basin("examples")?
+    defer s2.S2Basin.release(move basin)
+    let stream = basin.stream("events")?
+    defer s2.S2Stream.release(move stream)
+    if producer {
+        let result = try stream.with_producer(.{ max_batch_records: 1 }) { writer =>
+            let a = writer.submit(s2.records.AppendRecord.new(b"one".to_vec())?)?
+            let b = writer.submit(s2.records.AppendRecord.new(b"two".to_vec())?)?
+            pipeline_check(received.wait_timeout(3_000_000_000))?
+            pipeline_check(writer.state().unacked_batches == 2 && writer.try_wait(a)?.is_none())?
+            if close_client { client.close() } else { writer.abort() }
+            pipeline_check(reset.wait_timeout(3_000_000_000))?
+            pipeline_check((try writer.wait(a)) is .Err(.AbortedError { .. }))?
+            pipeline_check((try writer.wait(b)) is .Err(.AbortedError { .. }))?
+            pipeline_check((try writer.flush()) is .Err(.AbortedError { .. }))?
+            pipeline_check((try writer.close()) is .Err(.AbortedError { .. }))?
+        }
+        return result is .Err(.AbortedError { .. })
+    }
+    let result = try stream.with_append_session(.Some(.{ max_unacked_batches: 2 })) { writer =>
+        let a = writer.submit(s2.records.AppendBatch.new([s2.records.AppendRecord.new(b"one".to_vec())?])?)?
+        let b = writer.submit(s2.records.AppendBatch.new([s2.records.AppendRecord.new(b"two".to_vec())?])?)?
+        pipeline_check(received.wait_timeout(3_000_000_000))?
+        pipeline_check(writer.state().unacked_batches == 2 && writer.try_wait(a)?.is_none())?
+        pipeline_check(!writer.forget(b))?
+        if !close_client { cancel_batch_waits(writer, a)? }
+        if close_client { client.close() } else { writer.abort() }
+        pipeline_check(reset.wait_timeout(3_000_000_000))?
+        pipeline_check((try writer.wait(a)) is .Err(.AbortedError { .. }))?
+        pipeline_check((try writer.wait(b)) is .Err(.AbortedError { .. }))?
+        pipeline_check((try writer.flush()) is .Err(.AbortedError { .. }))?
+        pipeline_check((try writer.close()) is .Err(.AbortedError { .. }))?
+    }
+    result is .Err(.AbortedError { .. })
+}
+
+// spec: r1 A3, A3b, A6a, A8c, C12, T10
+test "scoped writers pipeline two batches before the first ack and reset before scope exit" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        for producer in [false, true] {
+            for close_client in [false, true] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port = std.sys.Net.local_port(listener)?
+                let sent = std.sync.WaitFlag.new()
+                let reset = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move sent)
+                defer std.sync.WaitFlag.close(move reset)
+                scope {
+                    let client = fork { pipeline_client(port, producer, close_client, sent, reset) ?? false }
+                    let server = match move accept_peer(listener) {
+                        .Some(peer) => await_pipeline(move peer, sent) ?? false,
+                        .None => false,
+                    }
+                    if server { reset.notify_all() }
+                    let ok = std.tasks.Task.join_ok(move client)
+                    assert server && ok
+                }
             }
         }
     }
