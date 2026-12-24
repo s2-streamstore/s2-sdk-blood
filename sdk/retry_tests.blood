@@ -39,3 +39,46 @@ test "unary success bodies that break remain retryable attempt failures" {
         }
     }
 }
+
+// spec: r1 E2, T3, T4, T7b
+test "retry-after from a rejected attempt survives a truncated body" {
+    let headers = http.ClientHeaders.new()
+    headers.append("retry-after-ms", "37")?
+    let config = http.ClientStubConfig { default_reply: .Some(.BodyErr {
+        status: 429, headers: move headers, prefix: b"part".to_vec(), kind: .Timeout { phase: .Total },
+    }) }
+    provide { http.Client.Stub(move config), std.sys.Clock.Test, std.sys.Random.Live } {
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), settings())?
+        defer s2.S2Client.release(move client)
+        let result = try client.list_basins()
+        assert result is .Err(.ServerError(server)) && server.status == 429 && server.message == "429"
+        assert std.sys.Clock.Test.reading() == 74_000_000
+        assert http.ClientStubCtrl.request_count() == 3 && http.ClientStubCtrl.open_body_count() == 0
+        let attempts = http.ClientStubCtrl.requests()
+        for i in 0..3 { assert attempts[i].headers.get("s2-attempt") == .Some("${i + 1}") }
+    }
+}
+
+// spec: r1 E2, T9, T10
+test "unary responses at the byte limit succeed and oversized bodies release their handle" {
+    let config = http.ClientStubConfig { chunk_size: 2 }
+    provide { http.Client.Stub(move config), std.sys.Clock.Live, std.sys.Random.Live } {
+        let flag = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move flag)
+        let client = s2.endpoints.ClientConfig.new("test", s2.endpoints.Endpoints.defaults())?
+        let context = s2.errors.Context { operation: "read", read_only: true }
+        let req = http.ClientRequest.new(.Get, "https://test.example/path")
+        req.max_response_bytes = 3
+        http.ClientStubCtrl.on_get("/path", 200, "abc")
+        let exact = s2.transport.execute(client, flag, req, context, .Repeatable, .None)?
+        assert exact.body == b"abc".to_vec() && http.ClientStubCtrl.open_body_count() == 0
+        for status in [200u16, 403] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/path", status, "abcd")
+            let failure = try s2.transport.execute(client, flag, req, context, .Repeatable, .None)
+            if status == 200 { assert failure is .Err(.ProtocolError { .. }) }
+            else { assert failure is .Err(.ServerError(server)) && server.status == 403 && server.message == "403" }
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
