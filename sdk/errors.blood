@@ -95,6 +95,47 @@ pub fn S2Error.finish_append(error: S2Error, earlier_indefinite_attempt: bool) -
     }
 }
 
+/// Stamp a terminal attempt with the session's current retry count. A wire
+/// request can outlive that budget when an ack or read restores it.
+pub fn S2Error.with_attempts(error: S2Error, attempts: u64) -> S2Error {
+    let owned = error.clone()
+    match move owned {
+        .ServerError(server) => {
+            server.context.attempts = attempts
+            .ServerError(move server)
+        },
+        .SeqNumMismatchError { server, assignable_seq_num } => {
+            server.context.attempts = attempts
+            .SeqNumMismatchError { server: move server, assignable_seq_num }
+        },
+        .FencingTokenMismatchError { server, current_fencing_token } => {
+            server.context.attempts = attempts
+            .FencingTokenMismatchError { server: move server, current_fencing_token: move current_fencing_token }
+        },
+        .ReadUnwrittenError { server, tail } => {
+            server.context.attempts = attempts
+            .ReadUnwrittenError { server: move server, tail }
+        },
+        .ConnectError { context, message } => {
+            context.attempts = attempts
+            .ConnectError { context: move context, message: move message }
+        },
+        .ConnectionLostError { context, unprocessed, message } => {
+            context.attempts = attempts
+            .ConnectionLostError { context: move context, unprocessed, message: move message }
+        },
+        .TimeoutError { context, message } => {
+            context.attempts = attempts
+            .TimeoutError { context: move context, message: move message }
+        },
+        .ProtocolError { context, message } => {
+            context.attempts = attempts
+            .ProtocolError { context: move context, message: move message }
+        },
+        other => move other,
+    }
+}
+
 @derive(Copy)
 pub struct CodeSemantics {
     pub status: u16,

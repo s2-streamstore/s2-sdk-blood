@@ -323,7 +323,9 @@ priv fn ReadSession.valid(s: ReadSession, batch: s2.proto.ReadBatch) -> bool {
 pub fn ReadSession.receive(mut s: ReadSession, request: u64, move batch: s2.proto.ReadBatch, advised: bool, now: f64) -> bool {
     if request != s.request || !(s.phase is .Streaming) || !s.read_issued || s.pull.is_none() { return false }
     if !s.valid(batch) {
-        s.finish(.Some(.ProtocolError { context: s.context.clone(), message: "invalid read batch" }))
+        let context = s.context.clone()
+        context.attempts = s.attempt
+        s.finish(.Some(.ProtocolError { context: move context, message: "invalid read batch" }))
         return true
     }
     s.read_issued = false
@@ -377,7 +379,7 @@ pub fn ReadSession.attempt_error(mut s: ReadSession, request: u64, error: s2.err
         s.next_open = now + s.config.retry.delay_seconds(s.attempt - 1, jitter, retry_after_ms)
         if s.attempt < std.u64.MAX { s.attempt += 1 }
     } else {
-        s.finish(.Some(error.clone()))
+        s.finish(.Some(error.with_attempts(s.attempt)))
         return
     }
     s.end_attempt()

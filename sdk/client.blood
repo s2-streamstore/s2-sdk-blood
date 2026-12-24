@@ -116,7 +116,7 @@ priv fn metrics_path(base: str, set: str, options: s2.types.MetricsOptions) -> s
 
 priv fn S2Client.call(c: S2Client, route: s2.transport.Route, method: http.Method, path: str, ctx: s2.errors.Context,
     body: Option<str> = .None, safety: s2.retry.RetrySafety = .Repeatable, token: bool = false, absent: Option<str> = .None)
-    -> http.ClientResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+    -> (http.ClientResponse, s2.errors.Context) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
 {
     s2.transport.check_open(c.flag, ctx)?
     let req = s2.transport.request(c.config, route, method, path, 1)?
@@ -125,14 +125,15 @@ priv fn S2Client.call(c: S2Client, route: s2.transport.Route, method: http.Metho
         let value = s2.transport.request_token()?
         req.headers.append("s2-request-token", value) catch { _ => fail s2.transport.protocol(ctx, "invalid request token") }
     }
-    s2.transport.execute(c.config, c.flag, req, ctx, safety, absent)?
+    s2.transport.execute_with_context(c.config, c.flag, req, ctx, safety, absent)?
 }
 
 priv fn S2Client.call_json<T: std.Json>(c: S2Client, route: s2.transport.Route, method: http.Method, path: str, ctx: s2.errors.Context,
     body: Option<str> = .None, safety: s2.retry.RetrySafety = .Repeatable, token: bool = false)
     -> T needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
 {
-    s2.transport.json<T>(c.call(route, method, path, ctx, body, safety, token)?, ctx)?
+    let (response, effective) = c.call(route, method, path, ctx, body, safety, token)?
+    s2.transport.json<T>(response, effective)?
 }
 
 priv fn basin_path(name: str) -> str fails { s2.errors.S2Error } {
@@ -143,31 +144,59 @@ priv fn basin_path(name: str) -> str fails { s2.errors.S2Error } {
 priv fn stream_path(name: str) -> str { "/streams/${segment(name)}" }
 
 pub fn S2Client.list_basins(c: S2Client, options: s2.types.ListOptions = s2.types.ListOptions {}) -> s2.types.ListBasinsResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let (page, _) = basins_page(c, options)?
+    move page
+}
+
+priv fn basins_page(c: S2Client, options: s2.types.ListOptions)
+    -> (s2.types.ListBasinsResponse, s2.errors.Context) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let ctx = context("list_basins", true)
-    let result = c.call_json<s2.types.ListBasinsResponse>(c.route(), .Get, list_path("/basins", options), ctx)?
+    let (response, ctx) = c.call(c.route(), .Get, list_path("/basins", options), ctx)?
+    let result = s2.transport.json<s2.types.ListBasinsResponse>(response, ctx)?
     if result.has_more && result.basins.is_empty() { fail s2.transport.protocol(ctx, "empty page marked has_more") }
-    result
+    (move result, move ctx)
 }
 
 pub fn S2Client.list_access_tokens(c: S2Client, options: s2.types.ListOptions = s2.types.ListOptions {}) -> s2.types.ListAccessTokensResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let (page, _) = access_tokens_page(c, options)?
+    move page
+}
+
+priv fn access_tokens_page(c: S2Client, options: s2.types.ListOptions)
+    -> (s2.types.ListAccessTokensResponse, s2.errors.Context) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let ctx = context("list_access_tokens", true)
-    let result = c.call_json<s2.types.ListAccessTokensResponse>(c.route(), .Get, list_path("/access-tokens", options), ctx)?
+    let (response, ctx) = c.call(c.route(), .Get, list_path("/access-tokens", options), ctx)?
+    let result = s2.transport.json<s2.types.ListAccessTokensResponse>(response, ctx)?
     if result.has_more && result.access_tokens.is_empty() { fail s2.transport.protocol(ctx, "empty page marked has_more") }
-    result
+    (move result, move ctx)
 }
 
 pub fn S2Client.list_network_policies(c: S2Client, options: s2.types.ListOptions = s2.types.ListOptions {}) -> s2.types.ListNetworkPoliciesResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let (page, _) = network_policies_page(c, options)?
+    move page
+}
+
+priv fn network_policies_page(c: S2Client, options: s2.types.ListOptions)
+    -> (s2.types.ListNetworkPoliciesResponse, s2.errors.Context) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let ctx = context("list_network_policies", true)
-    let result = c.call_json<s2.types.ListNetworkPoliciesResponse>(c.route(), .Get, list_path("/network-policies", options), ctx)?
+    let (response, ctx) = c.call(c.route(), .Get, list_path("/network-policies", options), ctx)?
+    let result = s2.transport.json<s2.types.ListNetworkPoliciesResponse>(response, ctx)?
     if result.has_more && result.network_policies.is_empty() { fail s2.transport.protocol(ctx, "empty page marked has_more") }
-    result
+    (move result, move ctx)
 }
 
 pub fn S2Basin.list_streams(b: S2Basin, options: s2.types.ListOptions = s2.types.ListOptions {}) -> s2.types.ListStreamsResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+    let (page, _) = streams_page(b, options)?
+    move page
+}
+
+priv fn streams_page(b: S2Basin, options: s2.types.ListOptions)
+    -> (s2.types.ListStreamsResponse, s2.errors.Context) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let ctx = b.context("list_streams", true)
-    let result = b.client.call_json<s2.types.ListStreamsResponse>(b.route, .Get, list_path("/streams", options), ctx)?
+    let (response, ctx) = b.client.call(b.route, .Get, list_path("/streams", options), ctx)?
+    let result = s2.transport.json<s2.types.ListStreamsResponse>(response, ctx)?
     if result.has_more && result.streams.is_empty() { fail s2.transport.protocol(ctx, "empty page marked has_more") }
-    result
+    (move result, move ctx)
 }
 
 pub fn S2Client.create_basin(c: S2Client, request: s2.types.CreateBasinRequest) -> s2.types.BasinInfo needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
@@ -195,7 +224,7 @@ pub fn S2Client.ensure_basin(c: S2Client, name: str, request: s2.types.EnsureBas
 {
     if request.config is .Some(config) && config.default_stream_config is .Some(stream) { stream.validate()? }
     let ctx = s2.errors.Context { operation: "ensure_basin", basin: .Some(name.clone()) }
-    let response = c.call(c.route(), .Put, basin_path(name)?, ctx, .Some(std.json.encode(request)))?
+    let (response, ctx) = c.call(c.route(), .Put, basin_path(name)?, ctx, .Some(std.json.encode(request)))?
     ensure_output<s2.types.BasinInfo>(response, ctx)?
 }
 
@@ -225,7 +254,7 @@ pub fn S2Basin.ensure_stream(b: S2Basin, name: str, config: s2.types.StreamConfi
     config.validate()?
     let ctx = b.context("ensure_stream", false)
     ctx.stream = .Some(name.clone())
-    let response = b.client.call(b.route, .Put, stream_path(name), ctx, .Some(std.json.encode(config)))?
+    let (response, ctx) = b.client.call(b.route, .Put, stream_path(name), ctx, .Some(std.json.encode(config)))?
     ensure_output<s2.types.StreamInfo>(response, ctx)?
 }
 
@@ -354,7 +383,7 @@ priv fn S2Stream.records_path(s: S2Stream) -> str { "${stream_path(s.name)}/reco
 pub fn S2Stream.check_tail(s: S2Stream) -> s2.StreamPosition needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let ctx = s.context("check_tail", true)
     let req = s.request(.Get, "${s.records_path()}/tail", false)?
-    let response = s2.transport.execute(s.client.config, s.client.flag, req, ctx, .Repeatable, .None)?
+    let (response, ctx) = s2.transport.execute_with_context(s.client.config, s.client.flag, req, ctx, .Repeatable, .None)?
     s2.transport.json<s2.types.TailResponse>(response, ctx)?.tail
 }
 
@@ -385,7 +414,7 @@ pub fn S2Stream.append(s: S2Stream, batch: s2.records.AppendBatch) -> s2.proto.A
     let req = s.request(.Post, s.records_path(), true)?
     req.body = .Json { data: std.json.encode(payload) }
     let policy = s.client.config.settings().retry.append_retry_policy
-    let response = s2.transport.execute(s.client.config, s.client.flag, req, ctx, .Append { policy, in_flight: true }, .None)?
+    let (response, ctx) = s2.transport.execute_with_context(s.client.config, s.client.flag, req, ctx, .Append { policy, in_flight: true }, .None)?
     let ack = s2.transport.json<s2.proto.AppendAck>(response, ctx)?
     s2.acks.validate_unary(ack, s2.acks.BatchExpectation.from_batch(batch), ctx)?
     ack
@@ -406,7 +435,7 @@ pub fn S2Stream.read(s: S2Stream, query: s2.read_session.Query, policy: s2.read_
         req.timeout.headers_ms += wait * 1000
         req.timeout.idle_ms += wait * 1000
     }
-    let response = s2.transport.execute(s.client.config, s.client.flag, req, ctx, .Repeatable, .None, policy is .Unbounded)?
+    let (response, ctx) = s2.transport.execute_with_context(s.client.config, s.client.flag, req, ctx, .Repeatable, .None, policy is .Unbounded)?
     let wire = s2.transport.json<WireReadBatch>(response, ctx)?
     let records: Vec<s2.records.SequencedRecord> = []
     for record in wire.records {
