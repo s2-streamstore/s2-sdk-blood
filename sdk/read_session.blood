@@ -162,6 +162,7 @@ priv fn ReadSession.finish(mut s: ReadSession, error: Option<s2.errors.S2Error>)
     s.settle()
 }
 
+/// Stop an open session. Cleanup never raises or replaces the iteration error.
 pub fn ReadSession.close(mut s: ReadSession) {
     if s.state.is_open { s.finish(.Some(s2.errors.S2Error.close_session(s.context, .None))) }
 }

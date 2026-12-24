@@ -204,7 +204,8 @@ pub fn LiveReadSession.state(live: LiveReadSession) -> s2.read_session.State {
     state
 }
 
-/// Stop reading and discard unread records. Normal pulls then fail with SessionClosedError.
+/// Close an open reader and discard unread records. Normal pulls then fail with SessionClosedError.
+/// Closing again succeeds. Only iteration reports an earlier failure or abort.
 /// UntilCaughtUp always ends immediately at an already observed tail.
 pub fn LiveReadSession.close(mut live: LiveReadSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if live.wire.client_is_closed() { live.session.client_closed() }

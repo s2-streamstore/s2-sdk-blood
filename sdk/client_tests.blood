@@ -524,3 +524,64 @@ test "idle writers close cleanly and unsent records settle on abort without open
         assert partial.forget(record)
     }
 }
+
+priv fn read_failure(port: u16) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    try {
+        let origin = "http://127.0.0.1:$port"
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.new(origin, origin)?)?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("missing")?
+        defer s2.S2Stream.release(move stream)
+        let reader = stream.read_session(s2.read_session.Query.from_seq_num(7))?
+        defer s2.LiveReadSession.release(move reader)
+        if !((try reader.next_record()) is .Err(.ServerError(e)) && e.status == 404) {
+            return .Err("missing server error")
+        }
+        reader.close()
+        reader.close()
+        reader.abort()
+        let state = reader.state()
+        if state.is_open || state.is_caught_up || state.next_seq_num != .Some(7) { return .Err("changed read state") }
+        .Ok((try reader.next_batch(.UntilCaughtUp)) is .Err(.ServerError(e)) && e.status == 404 &&
+            e.code == .Some("stream_not_found") && e.message == "not found" &&
+            (try reader.poll_event()) is .Err(.ServerError(again)) && again.status == 404)
+    } catch { error => .Err(error.message()) }
+}
+
+priv fn serve_missing(move peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error }
+{
+    let sock = http.H2Socket.accept(move peer, http.H2Config.streaming())?
+    defer http.H2Socket.close(move sock)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 3000)
+    let .Some(.Headers { stream, .. }) = sock.next_stream(deadline)? else { return false }
+    sock.send_headers(stream, [http.H2Field.new(":status", "404"), http.H2Field.new("content-type", "application/json")], false)?
+    sock.send_data(stream, std.bytes.of_str(r#"{"code":"stream_not_found","message":"not found"}"#), true)?
+    sock.flush(deadline)?
+    true
+}
+
+// spec: r1 R7a, R7d, R8c, R9, R9c, R9d
+test "a terminal HTTP2 read failure is reported only by iteration, even after repeated close" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let client: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork { read_failure(port) }
+            let served = match move accept_peer(listener) {
+                .Some(peer) => serve_missing(move peer) ?? false,
+                .None => false,
+            }
+            let result = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client)
+            if result is .Ok(.Err(message)) { std.sys.Stdio.write_out("$message\n")? }
+            assert served
+            assert result is .Ok(.Ok(true))
+        }
+    }
+}

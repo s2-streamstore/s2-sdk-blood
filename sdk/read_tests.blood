@@ -327,6 +327,8 @@ test "early reader shutdown preserves the first reason in every view" {
         closed.close()
         closed.abort()
         aborted.abort()
+        assert (try aborted.next_record()) is .Err(.AbortedError { .. })
+        aborted.close()
         aborted.close()
         client.close()
         assert !closed.state().is_open && !aborted.state().is_open && !parked.state().is_open
