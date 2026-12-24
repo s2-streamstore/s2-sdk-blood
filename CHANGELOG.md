@@ -4,6 +4,7 @@
 
 ### Breaking changes (upgrading from 0.2.0)
 
+- `client.close()` closes parked session sockets and now needs `std.sys.Net`, `std.sys.Poll`, and `std.sys.Clock`. Use `http.Client.Host` or `std.sys.Host` to supply all three. Releasing a handle still needs no services.
 - Management timestamps (`created_at`, `deleted_at`, `expires_at`) and metrics timestamps now use `std.time.Timestamp` instead of raw strings or integers. Use `s2.dates.parse_datetime()` to parse RFC 3339 strings, `std.time.format_rfc3339()` to format them, and `s2.dates.from_metrics_seconds()` to convert `u32` epoch seconds. Gauge and accumulation points now return `MetricPoint` (`timestamp`, `value`). Stream record timestamps stay integer milliseconds.
 - `wait(ticket)` keeps settled results so repeated calls return the same outcome. Call `forget(ticket)` after reading a settled ticket to bound memory in long-lived sessions.
 

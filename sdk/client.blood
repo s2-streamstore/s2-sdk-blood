@@ -3,6 +3,7 @@ namespace s2
 pub linear struct S2Client {
     priv config: s2.endpoints.ClientConfig,
     priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv sessions: s2.transport.Sessions,
 }
 
 pub linear struct S2Basin {
@@ -27,17 +28,22 @@ pub fn S2Client.from_env() -> S2Client needs { std.sys.Env } fails { s2.errors.S
 }
 
 priv fn new_client(move config: s2.endpoints.ClientConfig) -> S2Client {
-    S2Client { config: move config, flag: std.sync.Shared.new_atomic(false) }
+    S2Client { config: move config, flag: std.sync.Shared.new_atomic(false), sessions: s2.transport.Sessions.new() }
 }
 
 priv fn S2Client.share(c: S2Client) -> S2Client {
-    S2Client { config: c.config.clone(), flag: c.flag.share() }
+    S2Client { config: c.config.clone(), flag: c.flag.share(), sessions: c.sessions.share() }
 }
 
-pub fn S2Client.close(c: S2Client) { s2.transport.shutdown(c.flag) }
+/// Reject new requests, signal active work and close sockets parked between manual steps.
+pub fn S2Client.close(c: S2Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    s2.transport.shutdown(c.flag)
+    c.sessions.close()
+}
 
 pub fn S2Client.release(move c: S2Client) {
-    let S2Client { config: _, flag } = move c
+    let S2Client { config: _, flag, sessions } = move c
+    s2.transport.Sessions.release(move sessions)
     std.sync.Shared.release_atomic(move flag)
 }
 
@@ -468,7 +474,7 @@ pub linear struct LiveReadSession {
 }
 
 priv fn S2Stream.wire(s: S2Stream, ctx: s2.errors.Context) -> s2.transport.SessionWire {
-    s2.transport.SessionWire.new(s.client.config, s.client.flag, s.route, s.records_path(), ctx)
+    s2.transport.SessionWire.new(s.client.config, s.client.flag, s.route, s.records_path(), ctx, .Some(s.client.sessions))
 }
 
 priv fn S2Stream.append_defaults(s: S2Stream) -> s2.append_session.Config {
@@ -523,6 +529,8 @@ priv fn apply_append(mut wire: s2.transport.SessionWire, action: s2.append_sessi
 }
 
 pub fn LiveAppendSession.drive(mut live: LiveAppendSession, budget_ms: u64 = 20) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    live.wire.resume()
+    defer live.wire.park()
     if live.wire.client_is_closed() {
         live.session.client_closed()
         live.wire.reset()
@@ -545,11 +553,14 @@ pub fn LiveAppendSession.drive(mut live: LiveAppendSession, budget_ms: u64 = 20)
     }
     let deadline = live.session.wake_at()
     let event = live.wire.poll(budget_ms, deadline, deadline)
+    if live.wire.client_is_closed() { live.session.client_closed(); return }
     let now = s2.transport.now_seconds()
     if writer_event(mut live.session, live.wire, event, now, jitter()) { live.wire.reset() }
 }
 
 pub fn LiveProducer.drive(mut live: LiveProducer, budget_ms: u64 = 20) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { s2.errors.S2Error } {
+    live.wire.resume()
+    defer live.wire.park()
     if live.wire.client_is_closed() {
         live.producer.client_closed()
         live.wire.reset()
@@ -571,11 +582,14 @@ pub fn LiveProducer.drive(mut live: LiveProducer, budget_ms: u64 = 20) needs { s
         if !(action is .Send(_)) { return }
     }
     let event = live.wire.poll(budget_ms, live.producer.wake_at(), live.producer.write_deadline())
+    if live.wire.client_is_closed() { live.producer.client_closed(); return }
     let now = s2.transport.now_seconds()
     if writer_event(mut live.producer, live.wire, event, now, jitter()) { live.wire.reset() }
 }
 
 pub fn LiveReadSession.drive(mut live: LiveReadSession, budget_ms: u64 = 20) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    live.wire.resume()
+    defer live.wire.park()
     if live.wire.client_is_closed() {
         live.session.client_closed()
         live.wire.reset()
@@ -614,6 +628,12 @@ priv fn LiveReadSession.drive_once(mut live: LiveReadSession, started: f64, budg
         return
     }
     let event = live.wire.poll(budget_ms, .None, live.session.wake_at())
+    if live.wire.client_is_closed() {
+        live.session.client_closed()
+        live.reading = false
+        live.wire.reset()
+        return
+    }
     let now = s2.transport.now_seconds()
     let request = live.request
     match event {
