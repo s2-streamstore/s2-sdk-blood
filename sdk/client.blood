@@ -581,7 +581,7 @@ pub fn LiveReadSession.drive(mut live: LiveReadSession, budget_ms: u64 = 20) nee
         return
     }
     let now = s2.transport.now_seconds()
-    if !live.wire.receiving_error() { live.session.advance(now, jitter()) }
+    if !live.wire.has_response() { live.session.advance(now, jitter()) }
     live.drive_once(now, budget_ms)
     // A batch may end the attempt while the caller still has records to consume.
     while live.session.has_pending_actions() {
@@ -638,7 +638,9 @@ priv fn LiveReadSession.drive_once(mut live: LiveReadSession, started: f64, budg
             live.wire.reset()
             live.session.attempt_error(request, error, now, jitter(), retry_after_ms)
         },
-        .Pending => (),
+        .Pending => if live.wire.read_idle() && !live.wire.receiving_error() {
+            live.session.advance(now, jitter())
+        },
     }
 }
 
