@@ -191,10 +191,31 @@ let ack = stream.with_producer() { producer =>
 pending or unknown tickets. A long-lived producer retains settled results
 until you forget them or release the producer.
 
-Use `flush()` to send the partial batch
-and wait for all records accepted so far. Leaving the scope drains accepted
-writes, including when the callback fails. The callback error takes precedence
-over a drain error. Cancellation and client shutdown abort pending work.
+For prepared batches, use `stream.with_append_session()`. Each ticket
+returns one acknowledgment covering the entire batch.
+
+```blood
+let ack = stream.with_append_session() { writer =>
+    let batch = s2.records.AppendBatch.new([
+        s2.records.AppendRecord.new(b"first".to_vec())?,
+        s2.records.AppendRecord.new(b"second".to_vec())?,
+    ])?
+    let ticket = writer.submit(move batch)?
+    writer.wait(ticket)?
+}?
+```
+
+Both scoped writers can be shared between tasks within the callback. Put
+concurrent work in a named function accepting `s2.ScopedProducer` or
+`s2.ScopedAppendSession` and call it from the callback. Blood 0.0.19
+restricts nested `fork` and `all` blocks inside inline callbacks.
+
+Use `flush()` to send a producer's partial batch and wait for all work
+accepted so far. Call `close()` to stop acceptance and drain writes, or
+`abort()` to interrupt them. You can still inspect settled tickets. Leaving
+the scope drains accepted writes even when the callback fails. The callback
+error takes precedence over a drain error. Canceling the scope or closing
+the client aborts pending work.
 
 For manual control, use `stream.producer()` for records or
 `stream.append_session()` for prepared batches. They make progress during
@@ -345,7 +366,8 @@ sessions. It runs when `S2_ACCOUNT_ENDPOINT` is set and `S2_ACCESS_TOKEN` is
 
 - Blood 0.0.19 is pre-alpha; its TLS and cryptography are unaudited. Do not use
   this transport in production.
-- `with_producer` starts a parked task on scope entry. The first request
+- `with_producer` and `with_append_session` each start a parked task on
+  scope entry. The first request
   opens when a batch is ready. A blocked connection attempt can delay scope exit.
   If the task pool runs the fork inline at startup, the scope fails before
   calling your code. A queued worker that first runs during scope exit drains

@@ -161,5 +161,7 @@ test "inline producer fork fails before calling the body" {
         defer s2.S2Stream.release(move stream)
         let result = try stream.with_producer() { writer => writer.state() }
         assert result is .Err(error) && error.message() == "with_producer: requires an available worker thread"
+        let other = try stream.with_append_session() { writer => writer.state() }
+        assert other is .Err(error) && error.message() == "with_append_session: requires an available worker thread"
     }
 }
