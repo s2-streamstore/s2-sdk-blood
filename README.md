@@ -51,7 +51,9 @@ Upgrading from v0.1.0? See the [upgrade notes](CHANGELOG.md#upgrading-from-010).
 
 Copy the `s2` and `http` dependencies and the three capability grants from [`starter/package.blood`](starter/package.blood) into your `package.blood` (in a workspace, put the grants in `workspace.blood`).
 
-Pick a [release tag](https://github.com/s2-streamstore/s2-sdk-blood/releases) and keep `path: "sdk"`. Blood requires apps to grant capabilities to transitive dependencies, and your app configures the `http` client directly.
+Pick a [release tag](https://github.com/s2-streamstore/s2-sdk-blood/releases) and use the README at that tag. The examples below track `main`. To use unreleased changes, replace `tag` with `rev` and pin a full commit SHA, as in [Afterimage](https://github.com/s2-streamstore/afterimage/blob/main/package.blood).
+
+Keep `path: "sdk"`. Blood requires apps to grant capabilities to transitive dependencies, and your app configures the `http` client directly.
 
 Then lock and check your project:
 
