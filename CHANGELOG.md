@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.3.0](https://github.com/s2-streamstore/s2-sdk-blood/releases/tag/v0.3.0) (2026-12-24)
+
 ### Breaking changes (upgrading from 0.2.0)
 
 - `client.close()` now closes idle session sockets and requires `std.sys.Net`, `std.sys.Poll`, and `std.sys.Clock` (all provided by `http.Client.Host` or `std.sys.Host`). Releasing a handle still needs no services.

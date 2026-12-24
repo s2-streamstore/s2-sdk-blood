@@ -45,13 +45,13 @@ blood run
 
 It creates a temporary basin and stream, appends a record, reads it back, prints `Read hello at sequence number 0`, and cleans up.
 
-Upgrading from v0.1.0? See the [upgrade notes](CHANGELOG.md#upgrading-from-010).
+See the upgrade notes if you're coming from [v0.2.0](CHANGELOG.md#breaking-changes-upgrading-from-020) or [v0.1.0](CHANGELOG.md#upgrading-from-010).
 
 ## Installation
 
 Copy the `s2` and `http` dependencies and the three capability grants from [`starter/package.blood`](starter/package.blood) into your `package.blood` (in a workspace, put the grants in `workspace.blood`).
 
-Pick a [release tag](https://github.com/s2-streamstore/s2-sdk-blood/releases) and follow the README at that tag (the examples below track `main`). To use unreleased changes, replace `tag` with `rev` pinned to a full commit SHA, as in [Afterimage](https://github.com/s2-streamstore/afterimage/blob/main/package.blood).
+Pick a [release tag](https://github.com/s2-streamstore/s2-sdk-blood/releases) and follow the README at that tag (the examples below track `main`). To use unreleased changes, replace `tag` with `rev` pinned to a full commit SHA, as in [Afterimage](https://github.com/s2-streamstore/afterimage/blob/4ea4f69a0ce9926b999a0adffddc005baff10fc2/package.blood#L9-L17).
 
 Keep `path: "sdk"`. Blood requires apps to grant capabilities to transitive dependencies, and your app configures the `http` client directly.
 
