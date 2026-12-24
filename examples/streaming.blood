@@ -41,7 +41,7 @@ priv fn catch_up(stream: s2.S2Stream)
 
 pub fn main() -> u8 {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
         try {
             let client = s2.S2Client.from_env()?
             defer {

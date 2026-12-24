@@ -136,6 +136,38 @@ priv fn encode_request(mut req: http.ClientRequest, compression: s2.retry.Compre
     req.body = .Bytes(bytes)
 }
 
+// Keep the accepted response head until EOF. Client.execute can surface a
+// later body read error as a request failure without the original status.
+priv fn execute_once(req: http.ClientRequest, flag: std.sync.Shared<std.sync.Atomic<bool>>) -> http.ClientResponse
+    needs { http.Client } fails { http.ClientError }
+{
+    let (status, headers, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+    defer { http.Client.close_body(move body) ?? () }
+    let bytes: Vec<u8> = []
+    errdefer std.crypto.Wipe.wipe_in_place(mut bytes)
+    loop {
+        if closed(flag) { fail .Request { method: req.method, url: req.url.clone(), kind: .Cancelled } }
+        let remaining = req.max_response_bytes - bytes.len()
+        let ask = std.num.min(http.CLIENT_READ_CHUNK_BYTES, std.u64.saturating_add(remaining, 1))
+        let chunk = http.Client.read_body(mut body, ask) catch {
+            error => {
+                if status < 300 || error is .Request { kind: .Cancelled, .. } { fail error }
+                fail .Response { method: req.method, url: req.url.clone(), status, headers: move headers, body: [], kind: .Status }
+            },
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        defer std.crypto.Wipe.wipe_in_place(mut data)
+        if data.len() > remaining {
+            let seen = std.u64.saturating_add(bytes.len(), data.len())
+            fail .Response { method: req.method, url: req.url.clone(), status, headers: move headers,
+                body: [], kind: .BodyTooLarge { seen, max: req.max_response_bytes } }
+        }
+        bytes.push_bytes(data.view_of())
+        if done { break }
+    }
+    http.ClientResponse { method: req.method, url: req.url.clone(), status, headers: move headers, body: move bytes }
+}
+
 pub fn execute(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync.Atomic<bool>>, base: http.ClientRequest,
     context: s2.errors.Context, safety: s2.retry.RetrySafety, absent_code: Option<str>, unbounded: bool = false)
     -> http.ClientResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
@@ -150,7 +182,7 @@ pub fn execute(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync
         let req = base_req.clone()
         let n = ctx.attempts
         req.headers.set("s2-attempt", "$n") catch { _ => fail protocol(ctx, "invalid attempt header") }
-        let outcome = try http.Client.execute(req)
+        let outcome = try execute_once(req, flag)
         if closed(flag) {
             fail s2.errors.S2Error.AbortedError { context: ctx.clone() }
         }

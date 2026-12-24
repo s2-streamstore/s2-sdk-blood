@@ -263,6 +263,67 @@ priv fn accept_peer(listener: std.os.Fd) -> Option<std.os.Fd>
     } catch { std.sys.IoError { .. } => .None }
 }
 
+priv fn serve_partial_unary(move peer: std.os.Fd, finished: std.sync.WaitFlag) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    defer { std.sys.Net.close(move peer) ?? () }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, peer.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(3_000_000_000))? == 0 { return false }
+    let request = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(peer, mut request, 4096)? == 0 { return false }
+    let response = b"HTTP/1.1 409 Conflict\r\nContent-Length: 100\r\nContent-Type: application/json\r\n\r\n{\"code\":\"transaction_conflict\",\"message\":\"busy\"}"
+    std.sys.Net.send(peer, response)?
+    // Leave the advertised body unfinished until the client times out.
+    finished.wait_timeout(3_000_000_000)
+}
+
+priv fn partial_unary(port: u16, finished: std.sync.WaitFlag) -> Result<bool, str>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    defer finished.notify_all()
+    provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        try {
+            let origin = "http://127.0.0.1:$port"
+            let settings = s2.retry.ClientSettings { request_timeout: 0.25, retry: .{ max_attempts: 1 } }
+            let client = s2.S2Client.new("test", s2.endpoints.Endpoints.new(origin, origin)?, settings)?
+            defer s2.S2Client.release(move client)
+            let _ = client.list_basins()?
+            .Err("accepted incomplete response")
+        } catch { error => {
+            if error is .ServerError(server) && server.status == 409 && server.code.is_none() && server.message == "409" {
+                return .Ok(http.ClientReactorCtrl.open_body_count() == 0)
+            }
+            .Err(error.message())
+        } }
+    }
+}
+
+// spec: r1 E2, T7b, T10
+test "pooled unary HTTP keeps a 409 when the peer stalls during the body" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let finished = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move finished)
+        scope {
+            let client: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork { partial_unary(port, finished) }
+            let served = match move accept_peer(listener) {
+                .Some(peer) => serve_partial_unary(move peer, finished) ?? false,
+                .None => false,
+            }
+            let result = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client)
+            if result is .Ok(.Err(message)) { std.sys.Stdio.write_out("$message\n")? }
+            assert served
+            assert result is .Ok(.Ok(true))
+        }
+    }
+}
+
 // spec: r1 A1, A6, A8a, C7, T10
 test "live HTTP2 s2s append session frame round trip" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
