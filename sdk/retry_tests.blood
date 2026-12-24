@@ -82,3 +82,101 @@ test "unary responses at the byte limit succeed and oversized bodies release the
         }
     }
 }
+
+// spec: r1 T2, T2b, T2d, T4
+test "only resource creation with a stable request token retries uncertain server failures" {
+    let reply = http.StubReply.Ok { status: 503, body: std.bytes.of_str(r#"{"code":"unavailable","message":"try later"}"#) }
+    provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(move reply) }), std.sys.Clock.Test, std.sys.Random.Live } {
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), settings())?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        assert (try client.create_basin(.{ basin: "examples" })) is .Err(.ServerError(_))
+        for _ in 0..2 { assert (try basin.create_stream(.{ stream: "events" })) is .Err(.ServerError(_)) }
+        assert (try client.issue_access_token(.{ id: "service", scope: .{} })) is .Err(.ServerError(_))
+        assert (try client.create_network_policy(.{ slug: "office", policy: .{ public_net: .Some(.Cidrs(["192.0.2.0/24"])) } })) is .Err(.ServerError(_))
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 11
+        let previous = ""
+        for start in [0u64, 3, 6] {
+            let token = sent[start].headers.get("s2-request-token") ?? ""
+            assert !token.is_empty() && token != previous
+            for i in 0..3 {
+                assert sent[start + i].headers.get("s2-request-token") == .Some(token.clone())
+                assert sent[start + i].headers.get("s2-attempt") == .Some("${i + 1}")
+            }
+            previous = token.clone()
+        }
+        for i in 9..11 {
+            assert sent[i].headers.get("s2-request-token").is_none() && sent[i].headers.get("s2-attempt") == .Some("1")
+        }
+    }
+}
+
+// spec: r1 E4b, T2d
+test "non-idempotent creation retries a recognized definite failure only at its registered status" {
+    for status in [429u16, 503] {
+        let reply = http.StubReply.Ok { status, body: std.bytes.of_str(r#"{"code":"rate_limited","message":"busy"}"#) }
+        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(move reply) }), std.sys.Clock.Test, std.sys.Random.Live } {
+            let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), settings())?
+            defer s2.S2Client.release(move client)
+            let result = try client.issue_access_token(.{ id: "service", scope: .{} })
+            assert result is .Err(error) && error.is_retryable() && error.has_no_side_effects() == (status == 429)
+            assert http.ClientStubCtrl.request_count() == (if status == 429 { 3u64 } else { 1u64 })
+        }
+    }
+}
+
+// Switch the stub's response during the first retry delay. No network or
+// wall-clock timing is involved, and the SDK has to perform the retry.
+priv layer AfterRetry(path: str, body: str): std.sys.Clock needs { http.ClientStubCtrl } {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200, body)
+    }
+}
+
+// spec: r1 R3, T4, T5b, T7b
+test "unbounded unary reads retry past the budget with the original wait and an empty batch" {
+    let path = "/v1/streams/events/records"
+    let body = r#"{"records":[],"tail":{"seq_num":7,"timestamp":9}}"#
+    provide { http.Client.Stub(http.ClientStubConfig {}), AfterRetry(path, body), std.sys.Random.Live } {
+        let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), .{ retry: .{ max_attempts: 1 } })?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        http.ClientStubCtrl.on_get(path, 503, "")
+        let query = s2.read_session.Query.from_seq_num(7, .{ wait: .Some(12) })
+        assert (try stream.read(query)) is .Err(.ServerError(_))
+        let batch = stream.read(query, .Unbounded)?
+        assert batch.records.is_empty() && batch.tail is .Some(t) && t.seq_num == 7 && t.timestamp == 9
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3 && sent[2].headers.get("s2-attempt") == .Some("2")
+        for req in sent {
+            assert req.url.ends_with("?seq_num=7&wait=12") && req.timeout.total_ms == 17_000
+        }
+    }
+}
+
+// spec: r1 E7, R4, T4
+test "a malformed tail after a retry includes the operation, resource, and attempt count" {
+    let path = "/v1/streams/events/records/tail"
+    provide { http.Client.Stub(http.ClientStubConfig {}), AfterRetry(path, "{}"), std.sys.Random.Live } {
+        let client = s2.S2Client.new("test")?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        http.ClientStubCtrl.on_get(path, 503, "")
+        let result = try stream.check_tail()
+        assert http.ClientStubCtrl.request_count() == 2
+        assert result is .Err(error) && error is .ProtocolError { .. } &&
+            error.message().contains("check_tail basin=examples stream=events (2 attempts)")
+    }
+}
