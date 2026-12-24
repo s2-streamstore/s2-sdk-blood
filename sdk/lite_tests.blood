@@ -114,7 +114,7 @@ priv fn read_live(stream: s2.S2Stream)
 }
 
 priv fn exercise()
-    needs { std.tasks.Tasks, std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.tasks.Tasks, std.sys.Env, http.Client, http.ClientReactorCtrl, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { s2.errors.S2Error }
 {
     let client = s2.S2Client.from_env()?
@@ -161,6 +161,14 @@ priv fn exercise()
     let stream = basin.stream(events)?
     defer s2.S2Stream.release(move stream)
     require(stream.check_tail()?.seq_num == 0, "new stream tail not zero")?
+    // spec: r1 C13, C14
+    let scoped = stream.with_access_token("lite-reader")?
+    defer s2.S2Stream.release(move scoped)
+    let dials = http.ClientReactorCtrl.dials()
+    let reuses = http.ClientReactorCtrl.reuses()
+    require(scoped.check_tail()?.seq_num == 0, "derived handle changed streams")?
+    require(http.ClientReactorCtrl.dials() == dials && http.ClientReactorCtrl.reuses() == reuses + 1,
+        "changing the token did not reuse the connection")?
 
     let fence = s2.records.fence("lite-fence", .None)?
     let fenced = stream.append(s2.records.AppendBatch.new([move fence], .Some(0), .None)?)?
@@ -267,7 +275,9 @@ priv fn exercise()
     require(closed_cleanly && no_delivery, "control left a reader open or delivered a buffered record")?
     require(left.wire.has_response() && left.next_record()? is .Some(a) && a.position.seq_num == 2,
         "stopping one reader disrupted another")?
-    // spec: r1 C12, R9d
+    // spec: r1 C12, C14, R9d
+    let closer = other.with_access_token("lite-closer")?
+    defer s2.S2Client.release(move closer)
     let right = other_stream.read_session(s2.read_session.Query.from_seq_num(2))?
     defer s2.LiveReadSession.release(move right)
     require(right.next_record()? is .Some(b) && b.position.seq_num == 2, "second reader")?
@@ -276,7 +286,7 @@ priv fn exercise()
         let first = writer.submit(record("one")?)?
         let second = writer.submit(record("two")?)?
         // spec: r1 C12, A8c, A6
-        other.close()
+        closer.close()
         require((try writer.try_wait(first)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "first ticket")?
         require((try writer.wait(first)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "repeat aborted ticket")?
         require((try writer.wait(second)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "second ticket")?
@@ -378,7 +388,7 @@ priv fn follow_after_catch_up(stream: s2.S2Stream)
 }
 
 priv fn run_if_configured(configured: bool) -> bool
-    needs { std.tasks.Tasks, std.sys.Env, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.tasks.Tasks, std.sys.Env, http.Client, http.ClientReactorCtrl, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { s2.errors.S2Error }
 {
     if !configured { return false }

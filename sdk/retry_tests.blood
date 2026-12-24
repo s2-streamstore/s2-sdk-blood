@@ -306,7 +306,7 @@ test "a typed final rejection keeps both its payload and budget on an uncertain 
         server.status == 412 && server.code.is_none() && server.context.attempts == 2 && server.context.stream == .Some("events")
 }
 
-priv layer CancelOnSleep(sleeping: std.sync.WaitFlag, resume: std.sync.WaitFlag): std.sys.Clock {
+priv layer PauseOnSleep(sleeping: std.sync.WaitFlag, resume: std.sync.WaitFlag): std.sys.Clock {
     fn now() -> u64 { 0 }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
     fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
@@ -346,11 +346,52 @@ test "canceling a unary call during backoff sends no more requests and leaves th
 
 priv fn cancel_backoff(client: s2.S2Client, sleeping: std.sync.WaitFlag, resume: std.sync.WaitFlag)
     needs { http.Client, http.ClientStubCtrl, std.sys.Random } {
-    provide { CancelOnSleep(sleeping, resume) } {
+    provide { PauseOnSleep(sleeping, resume) } {
         let result = try client.list_basins()
         assert result is .Err(.AbortedError { context }) && context.operation == "list_basins" && context.attempts == 1
         assert http.ClientStubCtrl.request_count() == 1
         assert (try client.list_basins()) is .Err(.AbortedError { .. })
         assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+priv fn paused_list(client: s2.S2Client, sleeping: std.sync.WaitFlag, resume: std.sync.WaitFlag) -> bool
+    needs { http.Client, std.sys.Random }
+{
+    provide { PauseOnSleep(sleeping, resume) } {
+        (try client.list_basins()).is_ok()
+    }
+}
+
+// spec: r1 C10, C11, C14, T4
+test "access token overrides do not change a request already in backoff" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let parent = s2.S2Client.new("parent")?
+        defer s2.S2Client.release(move parent)
+        http.ClientStubCtrl.on_get("/v1/basins", 503, "")
+        let sleeping = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move sleeping)
+        let resume = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move resume)
+        scope {
+            let pending = fork { paused_list(parent, sleeping, resume) }
+            let paused = sleeping.wait_timeout(3_000_000_000)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/basins", 200, r#"{"basins":[],"has_more":false}"#)
+            let other = try {
+                let child = parent.with_access_token("child")?
+                defer s2.S2Client.release(move child)
+                child.list_basins()?
+            }
+            resume.notify_all()
+            let done = std.tasks.Task.join_ok(move pending)
+            assert paused && done && other.is_ok()
+        }
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3
+        assert calls[0].headers.get("authorization") == .Some("Bearer parent")
+        assert calls[1].headers.get("authorization") == .Some("Bearer child")
+        assert calls[2].headers.get("authorization") == .Some("Bearer parent")
+        assert calls[2].headers.get("s2-attempt") == .Some("2")
     }
 }

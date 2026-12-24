@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `with_access_token()` on clients, basins, and streams. The new handle uses its own token and shares the original client's settings and shutdown state.
+
 ## [0.3.0](https://github.com/s2-streamstore/s2-sdk-blood/releases/tag/v0.3.0) (2026-12-24)
 
 ### Breaking changes (upgrading from 0.2.0)

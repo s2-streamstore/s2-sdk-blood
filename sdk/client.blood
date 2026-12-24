@@ -33,8 +33,25 @@ priv fn new_client(move config: s2.endpoints.ClientConfig) -> S2Client {
     S2Client { config: move config, flag: std.sync.Shared.new_atomic(false), sessions: s2.transport.Sessions.new() }
 }
 
-priv fn S2Client.share(c: S2Client) -> S2Client {
-    S2Client { config: c.config.clone(), flag: c.flag.share(), sessions: c.sessions.share() }
+priv fn S2Client.derive(c: S2Client, move config: s2.endpoints.ClientConfig) -> S2Client {
+    S2Client { config: move config, flag: c.flag.share(), sessions: c.sessions.share() }
+}
+
+priv fn S2Client.share(c: S2Client) -> S2Client { c.derive(c.config.clone()) }
+
+/// Return a client with a new token and the same settings. Closing either client closes both.
+pub fn S2Client.with_access_token(c: S2Client, token: str) -> S2Client fails { s2.errors.S2Error } {
+    c.derive(s2.endpoints.ClientConfig.with_settings(token, c.config.endpoints, c.config.settings())?)
+}
+
+/// Return a handle to the same basin using a different token, inherited by its streams.
+pub fn S2Basin.with_access_token(b: S2Basin, token: str) -> S2Basin fails { s2.errors.S2Error } {
+    S2Basin { client: b.client.with_access_token(token)?, name: b.name.clone(), route: b.route.clone() }
+}
+
+/// Return a handle with a different token, preserving the stream configuration and encryption key.
+pub fn S2Stream.with_access_token(s: S2Stream, token: str) -> S2Stream fails { s2.errors.S2Error } {
+    S2Stream { client: s.client.with_access_token(token)?, basin: s.basin.clone(), name: s.name.clone(), route: s.route.clone() }
 }
 
 /// Reject new requests, signal active sessions, and close idle session sockets.

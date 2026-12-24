@@ -1,0 +1,192 @@
+namespace s2.client_tests
+
+priv fn rejected_token(result: Result<(), s2.errors.S2Error>) -> bool {
+    result is .Err(error) && error is .ValidationError { .. } && !error.message().contains("private")
+}
+
+// spec: r1 C1, C2, C14, L3
+test "access token overrides reject invalid credentials at every level before I/O" {
+    let client = s2.S2Client.new("root")?
+    defer s2.S2Client.release(move client)
+    let basin = client.basin("examples")?
+    defer s2.S2Basin.release(move basin)
+    let stream = basin.stream("events")?
+    defer s2.S2Stream.release(move stream)
+    let nul = std.text.from_utf8([0])?
+    let del = std.text.from_utf8([127])?
+    for token in ["", "private\r", "private\n", "private$nul", "private$del"] {
+        assert rejected_token(try { s2.S2Client.release(client.with_access_token(token)?) })
+        assert rejected_token(try { s2.S2Basin.release(basin.with_access_token(token)?) })
+        assert rejected_token(try { s2.S2Stream.release(stream.with_access_token(token)?) })
+    }
+}
+
+// spec: r1 C1, C3, C4, C6, C10, C13, C14, L3, T4
+test "access token overrides inherit settings and leave parents and siblings untouched" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        let endpoints = s2.endpoints.Endpoints.new("account.example", "basins.example")?
+        let settings = s2.retry.ClientSettings { connection_timeout: 1.25, request_timeout: 4.5, compression: .Gzip,
+            retry: .{ max_attempts: 2, min_base_delay: 0.0, max_base_delay: 0.0 } }
+        let root = s2.S2Client.new("root", endpoints, settings)?
+        defer s2.S2Client.release(move root)
+        let token = "account-private"
+        let client = root.with_access_token(token)?
+        defer s2.S2Client.release(move client)
+        token.push("-changed")
+        let parent = client.basin("examples")?
+        defer s2.S2Basin.release(move parent)
+        let basin = parent.with_access_token("basin-private")?
+        defer s2.S2Basin.release(move basin)
+        let key = s2.keys.EncryptionKey.from_bytes(b"test-key")?
+        let config = s2.types.StreamConfig { storage_class: .Some("standard") }
+        let stream = basin.stream("a/b", .Some(key), .Some(config.clone()))?
+        defer s2.S2Stream.release(move stream)
+        let first = stream.with_access_token("first-private")?
+        defer s2.S2Stream.release(move first)
+        let second = stream.with_access_token("second-private")?
+        defer s2.S2Stream.release(move second)
+        assert !"$client $parent $basin $stream $first $second".contains("private")
+
+        let path = "/v1/streams/a%2Fb/records"
+        http.ClientStubCtrl.on_get("/v1/basins", 200, r#"{"basins":[],"has_more":false}"#)
+        http.ClientStubCtrl.on_get("/v1/streams", 200, r#"{"streams":[],"has_more":false}"#)
+        http.ClientStubCtrl.on_get("$path/tail", 200, r#"{"tail":{"seq_num":0,"timestamp":0}}"#)
+        http.ClientStubCtrl.on_get(path, 503, "")
+        let _ = root.list_basins()?
+        let _ = client.list_basins()?
+        let _ = parent.list_streams()?
+        let _ = basin.list_streams()?
+        let _ = second.check_tail()?
+        let _ = stream.check_tail()?
+        assert (try first.read(s2.read_session.Query.from_seq_num(0))) is .Err(.ServerError(_))
+        let requests = http.ClientStubCtrl.requests()
+        let expected = ["root", "account-private", "account-private", "basin-private",
+            "second-private", "basin-private", "first-private", "first-private"]
+        assert requests.len() == expected.len()
+        for i in 0..expected.len() {
+            let req = requests[i]
+            assert req.headers.get_all("authorization") == ["Bearer ${expected[i]}"]
+            assert req.headers.get("accept-encoding") == .Some("gzip")
+            assert req.timeout.connect_ms == 1250 && req.timeout.total_ms == 4500
+        }
+        assert requests[1].url == "https://account.example/v1/basins"
+        for req in requests[2..] {
+            assert req.url.starts_with("https://basins.example/v1/streams")
+            assert req.headers.get("s2-basin") == .Some("examples")
+        }
+        for req in requests[4..] {
+            assert req.headers.get("s2-stream-config") == .Some(std.json.encode(config))
+        }
+        assert requests[4].headers.get("s2-encryption-key").is_none()
+        for req in requests[6..] {
+            assert req.url == "https://basins.example$path?seq_num=0"
+            assert req.headers.get("s2-encryption-key") == .Some("dGVzdC1rZXk=")
+        }
+        assert requests[7].headers.get("s2-attempt") == .Some("2")
+    }
+}
+
+// spec: r1 C12, C13, C14, M7
+test "access token overrides share shutdown in both directions and survive handle release" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Host } {
+        http.ClientStubCtrl.on_get("/v1/basins", 200, r#"{"basins":[],"has_more":false}"#)
+        let independent = s2.S2Client.new("root")?
+        defer s2.S2Client.release(move independent)
+        for close_parent in [false, true] {
+            let parent = s2.S2Client.new("root")?
+            defer s2.S2Client.release(move parent)
+            let child = parent.with_access_token("child")?
+            defer s2.S2Client.release(move child)
+            let basin = child.basin("examples")?
+            defer s2.S2Basin.release(move basin)
+            let stream = basin.stream("events")?
+            defer s2.S2Stream.release(move stream)
+            let derived = stream.with_access_token("derived")?
+            defer s2.S2Stream.release(move derived)
+            s2.S2Client.release(child.with_access_token("sibling")?)
+            let listing = child.list_all_basins()
+            let reader = derived.read_session(s2.read_session.Query.from_tail())?
+            defer s2.LiveReadSession.release(move reader)
+            assert reader.state().is_open
+            if close_parent { parent.close() } else { child.close() }
+            let later = child.with_access_token("later")?
+            defer s2.S2Client.release(move later)
+            assert !reader.state().is_open
+            assert (try parent.list_basins()) is .Err(.ClientClosedError { .. })
+            assert (try listing.next()) is .Err(.ClientClosedError { .. })
+            assert (try later.list_basins()) is .Err(.ClientClosedError { .. })
+            assert (try basin.list_streams()) is .Err(.ClientClosedError { .. })
+            assert (try derived.check_tail()) is .Err(.ClientClosedError { .. })
+            assert (try { s2.LiveReadSession.release(derived.read_session(s2.read_session.Query.from_tail())?) }) is .Err(.ClientClosedError { .. })
+            assert (try { s2.LiveProducer.release(stream.producer()?) }) is .Err(.ClientClosedError { .. })
+            assert (try { s2.LiveAppendSession.release(derived.append_session()?) }) is .Err(.ClientClosedError { .. })
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        assert independent.list_basins()?.basins.is_empty()
+    }
+}
+
+priv fn serve_token_read(listener: std.os.Fd, token: str, reconnect: bool)
+    -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, s2.errors.S2Error }
+{
+    let .Some(peer) = move accept_peer(listener) else { return false }
+    let sock = http.H2Socket.accept(move peer, http.H2Config.streaming())?
+    defer http.H2Socket.close(move sock)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 3000)
+    let .Some(.Headers { stream, headers, .. }) = sock.next_stream(deadline)? else { return false }
+    let config = s2.types.StreamConfig { storage_class: .Some("standard") }
+    if !has_h2_header(headers, "authorization", "Bearer $token", true) ||
+        !has_h2_header(headers, "s2-encryption-key", "dGVzdC1rZXk=", true) ||
+        !has_h2_header(headers, "s2-stream-config", std.json.encode(config)) { return false }
+    sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "s2s/proto")], false)?
+    let batch = s2.proto.ReadBatch { records: [], tail: .Some(pos(7)) }
+    sock.send_data(stream, s2.s2s.encode(s2.proto.encode_read_batch(batch), .None, reconnect)?, false)?
+    sock.flush(deadline)?
+    true
+}
+
+priv fn read_with_tokens(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let origin = "http://127.0.0.1:$port"
+    let client = s2.S2Client.new("root", s2.endpoints.Endpoints.new(origin, origin)?, .{ retry: .{ max_attempts: 1 } })?
+    defer s2.S2Client.release(move client)
+    let basin = client.basin("examples")?
+    defer s2.S2Basin.release(move basin)
+    let key = s2.keys.EncryptionKey.from_bytes(b"test-key")?
+    let base = basin.stream("events", .Some(key), .Some(.{ storage_class: .Some("standard") }))?
+    defer s2.S2Stream.release(move base)
+    let first = base.with_access_token("first")?
+    defer s2.S2Stream.release(move first)
+    let query = s2.read_session.Query.from_seq_num(7)
+    let original = first.read_session(query)?
+    defer s2.LiveReadSession.release(move original)
+    if !(original.next_event()? is .Some(.Heartbeat(_))) { return false }
+    // Open another session before following the peer's reconnect advice.
+    let second = first.with_access_token("second")?
+    defer s2.S2Stream.release(move second)
+    let newer = second.read_session(query)?
+    defer s2.LiveReadSession.release(move newer)
+    if !(newer.next_event()? is .Some(.Heartbeat(_))) { return false }
+    original.next_event()? is .Some(.Heartbeat(_))
+}
+
+// spec: r1 C4, C10, C14, R6, T6, L3
+test "access token overrides leave an existing HTTP2 reader's credentials intact across reconnects" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let reader = fork { read_with_tokens(port) ?? false }
+            let served = (serve_token_read(listener, "first", true) ?? false) &&
+                (serve_token_read(listener, "second", false) ?? false) &&
+                (serve_token_read(listener, "first", false) ?? false)
+            let read = std.tasks.Task.join_ok(move reader)
+            assert served
+            assert read
+        }
+    }
+}
