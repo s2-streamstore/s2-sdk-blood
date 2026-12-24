@@ -239,12 +239,27 @@ priv fn exercise()
     defer s2.S2Basin.release(move other_basin)
     let other_stream = other_basin.stream(events)?
     defer s2.S2Stream.release(move other_stream)
-    // spec: r1 C12, R9d
+    // spec: r1 C11, R6c, R7d, R9b
     let left = other_stream.read_session(s2.read_session.Query.from_seq_num(1))?
     defer s2.LiveReadSession.release(move left)
+    require(left.next_record()? is .Some(a) && a.position.seq_num == 1, "first reader")?
+    let stopped = other_stream.read_session(s2.read_session.Query.from_seq_num(1))?
+    let control = stopped.control()
+    defer s2.ReadControl.release(move control)
+    s2.ReadControl.release(stopped.control())
+    let first_read = try stopped.next_record()
+    control.close()
+    let closed_cleanly = !stopped.state().is_open && !stopped.wire.has_response()
+    let no_delivery = (try stopped.next_batch()) is .Err(.SessionClosedError { .. }) && stopped.state().next_seq_num == .Some(2)
+    s2.LiveReadSession.release(move stopped)
+    control.abort()
+    require(first_read is .Ok(.Some(r)) && r.position.seq_num == 1, "released control stopped a reader")?
+    require(closed_cleanly && no_delivery, "control left a reader open or delivered a buffered record")?
+    require(left.wire.has_response() && left.next_record()? is .Some(a) && a.position.seq_num == 2,
+        "stopping one reader disrupted another")?
+    // spec: r1 C12, R9d
     let right = other_stream.read_session(s2.read_session.Query.from_seq_num(2))?
     defer s2.LiveReadSession.release(move right)
-    require(left.next_record()? is .Some(a) && a.position.seq_num == 1, "first reader")?
     require(right.next_record()? is .Some(b) && b.position.seq_num == 2, "second reader")?
     require(left.wire.has_response() && right.wire.has_response(), "expected two parked reads")?
     let closed = try other_stream.with_producer(.{ linger: 10.0 }) { writer =>

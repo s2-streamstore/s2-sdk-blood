@@ -168,6 +168,7 @@ All read methods share one cursor, so you can switch between them freely:
 - `poll_event(ms)` and `poll_batch_event(ms)` return a buffered event or run one transport step (useful in loops doing other work; keep network I/O off UI threads since connects and writes can take longer than `ms`).
 - `state()` returns the next sequence number, last observed tail, and open/caught-up flags.
 - `close()` and `abort()` stop an open reader and discard unread records (further reads fail with `SessionClosedError` or `AbortedError`).
+- To stop a reader from another task, take `let control = reader.control()` before reading and call `control.close()` or `control.abort()`. Release it with `defer s2.ReadControl.release(move control)`.
 
 See [`examples/streaming.blood`](examples/streaming.blood) for a complete runnable example.
 
