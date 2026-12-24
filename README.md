@@ -301,6 +301,17 @@ retry-after, `s2s` framing, acknowledgments, batching, and append/read session
 state. Additional tests exercise protobuf round trips, unary requests with an
 HTTP stub, and append/read sessions over loopback HTTP/2.
 
+Run `python3 tools/conformance.py` for an uncached audit, or add `--json` for
+machine-readable output. It prints the pinned and tested spec commits, counts
+distinct cases, verifies both batcher modes, and identifies each type-system
+skip. Set `S2_SPECS_DIR` to compare a draft checkout. The report says whether
+the optional Lite integration ran.
+
+The command fails on broken tests, missing suites, inconsistent totals,
+or unexplained skips. A successful audit still lists known implementation
+gaps and rule IDs without tagged evidence. Tags indicate tests to inspect,
+and do not establish full conformance.
+
 ## Run the examples against S2 Lite
 
 Start Lite and set the [standard S2 environment variables](#quick-start-with-s2-lite).

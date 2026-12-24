@@ -261,6 +261,7 @@ priv fn script(move steps: std.json.Cursor) -> Vec<Vec<u8>> fails { std.json.Bad
     result
 }
 
+// spec: r1 A9, A9a, A9b, A9c, A9d, A9e
 test "append_state.json" {
     provide { std.sys.Host } {
         let bytes = s2.vector_tests.fixture("append_state")?

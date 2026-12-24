@@ -1,5 +1,6 @@
 namespace s2.proto_tests
 
+// spec: r1 D1, D4
 test "all seven s2.v1 protobuf messages round-trip canonical wire" {
     let stream_position = std.enc.hex_decode_vec("08011002")?
     let encoded_stream_position = s2.proto.encode_stream_position(s2.proto.decode_stream_position(stream_position)?)
@@ -24,6 +25,7 @@ test "all seven s2.v1 protobuf messages round-trip canonical wire" {
     assert std.bytes.eq(encoded_read_batch, read_batch)
 }
 
+// spec: r1 F1
 test "protobuf preserves optional defaults and skips unknown fields at each depth" {
     let wire = std.enc.hex_decode_vec("0a0708009806011a0010001a00a20602abcdab060801ac06")?
     let got = s2.proto.decode_append_input(wire)?
@@ -41,6 +43,7 @@ test "protobuf preserves optional defaults and skips unknown fields at each dept
     assert s2.proto.encode_read_batch(empty).is_empty()
 }
 
+// spec: r1 D4
 test "protobuf rejects malformed wire and preserves full-width integers" {
     let overflow = std.enc.hex_decode_vec("08ffffffffffffffffff02")?
     let bad_string = std.enc.hex_decode_vec("1a01ff")?
@@ -52,6 +55,7 @@ test "protobuf rejects malformed wire and preserves full-width integers" {
     assert decoded.seq_num == std.u64.MAX && decoded.timestamp == std.u64.MAX
 }
 
+// spec: r1 A1, D1
 test "validated append batches convert to wire messages and ack expectations" {
     let record = s2.records.AppendRecord.new([255u8], [s2.records.Header { name: [97u8], value: [1u8] }], .Some(0))?
     let batch = s2.records.AppendBatch.new([record], .Some(42), .Some(""))?

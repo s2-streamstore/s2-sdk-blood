@@ -9,6 +9,7 @@ priv fn record() -> s2.records.AppendRecord fails { s2.errors.S2Error } {
     s2.records.AppendRecord.new(b"hello".to_vec(), [], .None)?
 }
 
+// spec: r1 A7, A8c
 test "producer flush covers accepted records discarded by abort" {
     let p = producer()?
     let before = p.flush(0.0)?
@@ -20,6 +21,7 @@ test "producer flush covers accepted records discarded by abort" {
     assert p.flushed(after) is .Some(.Err(.AbortedError { .. }))
 }
 
+// spec: r1 A5a
 test "producer seals an expired batch before accepting the next record" {
     let p = producer()?
     let _ = p.submit(record()?, 0.0)
@@ -41,7 +43,7 @@ priv fn ack(start: u64, end: u64) -> s2.proto.AppendAck {
         end: .Some(tail), tail: .Some(tail) }
 }
 
-// spec: A4a, T6b. A collected cancellation leaves a gap in the ticket sequence.
+// spec: r1 A4a, T6b. A collected cancellation leaves a gap in the ticket sequence.
 test "append retry skips collected tickets and preserves FIFO and flush boundaries" {
     let context = s2.errors.Context { operation: "append" }
     let session = s2.append_session.AppendSession.new(.{ max_unacked_batches: 1 }, context)?
@@ -78,6 +80,7 @@ test "append retry skips collected tickets and preserves FIFO and flush boundari
     assert session.flushed(final_cut) is .Some(.Ok(()))
 }
 
+// spec: r1 A4b, A6, A7
 test "producer can collect sibling tickets out of order without affecting flush" {
     let p = producer()?
     let first = p.submit(record()?, 0.0)
@@ -101,7 +104,7 @@ test "producer can collect sibling tickets out of order without affecting flush"
     assert p.take_outcome(later).is_none()
 }
 
-// spec: E4b, T6b. A mismatched status must not authorize a resend after progress.
+// spec: r1 E4b, T6b. A mismatched status must not authorize a resend after progress.
 test "append rejects server_draining with the wrong HTTP status" {
     let context = s2.errors.Context { operation: "append" }
     let session = s2.append_session.AppendSession.new(.{}, context)?
@@ -122,6 +125,7 @@ test "append rejects server_draining with the wrong HTTP status" {
     assert session.next_action(0.2).is_none()
 }
 
+// spec: r1 A6a, A8b
 test "append session can collect successful, failed and rejected tickets" {
     let session = s2.append_session.AppendSession.new(s2.append_session.Config {}, s2.errors.Context { operation: "append" })?
     let batch = s2.records.AppendBatch.new([record()?], .None, .None)?
@@ -144,4 +148,18 @@ test "append session can collect successful, failed and rejected tickets" {
     let rejected = session.submit(move batch, 0.3)
     assert session.take_submission(rejected) is .Rejected(.SessionClosedError { .. })
     assert session.submission(rejected) is .Rejected(.ValidationError { .. })
+}
+
+// spec: r1 A3
+test "inline producer fork fails before calling the body" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Host, http.DnsLookup } {
+        let client = s2.S2Client.new("ignored")?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("inline-test")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let result = try stream.with_producer() { writer => writer.state() }
+        assert result is .Err(error) && error.message() == "with_producer: requires an available worker thread"
+    }
 }
