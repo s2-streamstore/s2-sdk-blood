@@ -500,7 +500,7 @@ pub fn LiveAppendSession.drive(mut live: LiveAppendSession, budget_ms: u64 = 20)
         return
     }
     let now = s2.transport.now_seconds()
-    live.session.advance(now, jitter())
+    if !live.wire.receiving_error() { live.session.advance(now, jitter()) }
     if live.session.next_action(now) is .Some(action) {
         match (try apply_append(mut live.wire, action)) {
             .Ok(connected) => if connected { live.session.connected(s2.transport.now_seconds()) },
@@ -536,7 +536,7 @@ pub fn LiveProducer.drive(mut live: LiveProducer, budget_ms: u64 = 20) needs { s
         return
     }
     let now = s2.transport.now_seconds()
-    live.producer.advance(now, jitter())?
+    if !live.wire.receiving_error() { live.producer.advance(now, jitter())? }
     if live.producer.next_action(now) is .Some(action) {
         match (try apply_append(mut live.wire, action)) {
             .Ok(connected) => if connected { live.producer.connected(s2.transport.now_seconds()) },
@@ -581,7 +581,7 @@ pub fn LiveReadSession.drive(mut live: LiveReadSession, budget_ms: u64 = 20) nee
         return
     }
     let now = s2.transport.now_seconds()
-    live.session.advance(now, jitter())
+    if !live.wire.receiving_error() { live.session.advance(now, jitter()) }
     live.drive_once(now, budget_ms)
     // A batch may end the attempt while the caller still has records to consume.
     while live.session.has_pending_actions() {
