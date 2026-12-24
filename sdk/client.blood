@@ -1,18 +1,20 @@
 namespace s2
 
-pub linear struct S2Client {
+// Shared fields already require release. An explicit linear struct also
+// blocks read-only access from fork, including through basin and stream.
+pub struct S2Client {
     priv config: s2.endpoints.ClientConfig,
     priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
     priv sessions: s2.transport.Sessions,
 }
 
-pub linear struct S2Basin {
+pub struct S2Basin {
     priv client: S2Client,
     priv name: str,
     priv route: s2.transport.Route,
 }
 
-pub linear struct S2Stream {
+pub struct S2Stream {
     priv client: S2Client,
     priv basin: str,
     priv name: str,

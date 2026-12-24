@@ -239,6 +239,16 @@ priv fn exercise()
     defer s2.S2Basin.release(move other_basin)
     let other_stream = other_basin.stream(events)?
     defer s2.S2Stream.release(move other_stream)
+    // spec: r1 C11
+    scope {
+        let a = fork { (try other.get_basin_config(name)).is_ok() }
+        let b = fork { (try other_basin.get_stream_config(events)).is_ok() }
+        let c = fork { (try other_stream.check_tail()).is_ok() }
+        let client_ok = std.tasks.Task.join_ok(move a)
+        let basin_ok = std.tasks.Task.join_ok(move b)
+        let stream_ok = std.tasks.Task.join_ok(move c)
+        require(client_ok && basin_ok && stream_ok, "concurrent client, basin, and stream requests")?
+    }
     // spec: r1 C11, R6c, R7d, R9b
     let left = other_stream.read_session(s2.read_session.Query.from_seq_num(1))?
     defer s2.LiveReadSession.release(move left)
