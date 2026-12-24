@@ -1,7 +1,7 @@
 namespace s2
 
 /// Released package version used in the HTTP User-Agent.
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 @derive(Copy, std.Json)
 pub struct StreamPosition {
