@@ -185,6 +185,16 @@ test "repeated retry-after-ms headers on an HTTP response are ignored" {
     }
 }
 
+priv fn has_h2_header(headers: Vec<http.H2Field>, name: str, value: str, sensitive: bool = false) -> bool {
+    let found = false
+    for field in headers {
+        if !field.named(name) { continue }
+        if found || (sensitive && !field.never_index) || !std.bytes.eq(field.value, value) { return false }
+        found = true
+    }
+    found
+}
+
 priv fn serve_append_run(mut sock: http.H2Socket) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { http.FetchError, http.H2Error, s2.errors.S2Error, proto.Error }
@@ -192,14 +202,9 @@ priv fn serve_append_run(mut sock: http.H2Socket) -> bool
     let deadline = http.read_deadline(std.sys.Clock.now(), 3000)
     let .Some(.Headers { stream, headers, end_stream }) = sock.next_stream(deadline)? else { return false }
     assert !end_stream
-    let content_type = false
-    let user_agent = false
-    for field in headers {
-        if field.named("content-type") { content_type = std.bytes.eq(field.value, "s2s/proto") }
-        if field.named("user-agent") { user_agent = std.bytes.eq(field.value, "s2-sdk-blood/${s2.VERSION}") }
-    }
-    assert content_type
-    assert user_agent
+    assert has_h2_header(headers, "content-type", "s2s/proto")
+    assert has_h2_header(headers, "user-agent", "s2-sdk-blood/${s2.VERSION}")
+    assert has_h2_header(headers, "authorization", "Bearer writer", true)
     sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "s2s/proto")], false)?
     let decoder = s2.s2s.Decoder.new(s2.errors.Context { operation: "loopback" }, .None)
     loop {
@@ -238,7 +243,9 @@ priv fn append_live(port: u16, reset: std.sync.WaitFlag, path: ClosePath) -> Res
         defer s2.S2Client.release(move client)
         let basin = client.basin("examples")?
         defer s2.S2Basin.release(move basin)
-        let stream = basin.stream("events")?
+        let base = basin.stream("events")?
+        defer s2.S2Stream.release(move base)
+        let stream = base.with_access_token("writer")?
         defer s2.S2Stream.release(move stream)
         let stop = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move stop)
@@ -343,7 +350,7 @@ test "pooled unary HTTP keeps a 409 when the peer stalls during the body" {
     }
 }
 
-// spec: r1 A1, A6, A8a, C7, T8, T10
+// spec: r1 A1, A6, A8a, C7, C14, T8, T10
 test "live HTTP2 s2s append session frame round trip" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
         std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks }

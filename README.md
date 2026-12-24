@@ -105,6 +105,18 @@ pub fn main() fails { s2.errors.S2Error } {
 
 Client, basin, and stream handles can be shared across tasks. Call `client.close()` to shut down the client and its sessions; releasing a handle alone leaves existing sessions open.
 
+### Access token overrides
+
+Call `with_access_token(token)` on a client, basin, or stream to get a new handle with the same settings. The SDK validates the token immediately. Child handles and new sessions inherit it. Existing calls and sessions keep their original token across retries and reconnects.
+
+```blood
+let scoped = stream.with_access_token(read_token)?
+defer s2.S2Stream.release(move scoped)
+let tail = scoped.check_tail()?
+```
+
+Single-request calls share the HTTP client's connection pool. Calling `close()` on either client shuts down both. Use `release()` to drop just the derived handle.
+
 ### Streaming writes
 
 Use `stream.with_producer()` to batch records in the background while your code does other work (requires `std.tasks.Tasks = std.tasks.PoolTasks` and `std.sys.Host`):
