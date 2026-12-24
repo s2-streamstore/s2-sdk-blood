@@ -4,6 +4,7 @@ namespace s2
 pub struct ScopedProducer {
     priv inner: std.sync.Mutex<s2.producer.Producer>,
     priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv context: s2.errors.Context,
     priv ready: std.sync.WaitFlag,
     priv interrupted: std.sync.WaitFlag,
 }
@@ -16,7 +17,7 @@ pub struct ScopedProducer {
 {
     let LiveProducer { producer, wire } = s.producer(batching, config)?
     let writer = ScopedProducer { inner: std.sync.Mutex.new(move producer), flag: s.client.flag.share(),
-        ready: std.sync.WaitFlag.new(), interrupted: std.sync.WaitFlag.new() }
+        context: wire.context.clone(), ready: std.sync.WaitFlag.new(), interrupted: std.sync.WaitFlag.new() }
     defer ScopedProducer.release(move writer)
     // The fork borrows the linear wire exclusively. Callers only lock producer state.
     let transport = std.sync.Mutex.new(move wire)
@@ -34,7 +35,10 @@ pub struct ScopedProducer {
             }
         }
         defer std.tasks.Task.join_ok(move worker)
-        defer writer.finish()
+        defer {
+            if std.tasks.scope_cancelled() { writer.abort() }
+            else { writer.finish() }
+        }
         if writer.state().failure is .Some(error) { fail error }
         body(writer)?
     }
@@ -43,7 +47,7 @@ pub struct ScopedProducer {
 }
 
 priv fn ScopedProducer.release(move writer: ScopedProducer) {
-    let ScopedProducer { inner, ready, interrupted, flag } = move writer
+    let ScopedProducer { inner, ready, interrupted, flag, .. } = move writer
     std.sync.Shared.release_atomic(move flag)
     std.sync.WaitFlag.close(move ready)
     std.sync.WaitFlag.close(move interrupted)
@@ -51,7 +55,7 @@ priv fn ScopedProducer.release(move writer: ScopedProducer) {
 }
 
 priv fn ScopedProducer.stopping(writer: ScopedProducer) -> bool {
-    writer.interrupted.is_set() || s2.transport.closed(writer.flag) || std.tasks.scope_cancelled()
+    writer.interrupted.is_set() || s2.transport.closed(writer.flag)
 }
 
 priv fn ScopedProducer.finish(writer: ScopedProducer) needs { std.sys.Clock } {
@@ -76,6 +80,7 @@ pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.App
 {
     let (ticket, status) = writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
+        check_wait(writer.context, "submit")?
         let id = p.submit(move record, s2.transport.now_seconds())
         (id, p.take_submission(id))
     }
@@ -84,9 +89,11 @@ pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.App
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
         status = writer.inner.with { mut p =>
             if writer.stopping() { p.abort() }
+            else if std.tasks.scope_cancelled() { let _ = p.cancel_submit(ticket, s2.transport.now_seconds()) }
             p.take_submission(ticket)
         }
     }
+    if status is .Canceled { fail cancelled_wait(writer.context, "submit") }
     require_accepted(status)?
     ticket
 }
@@ -116,6 +123,7 @@ pub fn ScopedProducer.wait(writer: ScopedProducer, ticket: u64) -> s2.producer.R
 {
     loop {
         if writer.try_wait(ticket)? is .Some(ack) { return move ack }
+        check_wait(writer.context, "wait")?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
@@ -137,6 +145,7 @@ pub fn ScopedProducer.flush(writer: ScopedProducer)
             if outcome is .Err(error) { fail error }
             return
         }
+        check_wait(writer.context, "flush")?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
@@ -155,6 +164,7 @@ pub fn ScopedProducer.close(writer: ScopedProducer) needs { std.sys.Clock } fail
         let state = writer.state()
         if state.failure is .Some(error) { fail error }
         if state.status is .Closed { return }
+        check_wait(writer.context, "close")?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
@@ -190,7 +200,7 @@ priv fn ScopedProducer.receive_event(writer: ScopedProducer, wire: s2.transport.
 }
 
 impl ScopedDrive for ScopedProducer {
-    fn shutdown(writer: Self) -> bool { writer.stopping() }
+    fn shutdown(writer: Self) -> bool { writer.stopping() || std.tasks.scope_cancelled() }
     fn interrupt(writer: Self) { writer.abort() }
     fn step(writer: Self, now: f64, receiving_error: bool, random: f64) -> Step { writer.on_step(now, receiving_error, random) }
     fn did_connect(writer: Self, now: f64) { writer.connected(now) }
@@ -203,6 +213,7 @@ impl ScopedDrive for ScopedProducer {
 pub struct ScopedAppendSession {
     priv inner: std.sync.Mutex<s2.append_session.AppendSession>,
     priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv context: s2.errors.Context,
     priv ready: std.sync.WaitFlag,
     priv interrupted: std.sync.WaitFlag,
 }
@@ -215,7 +226,7 @@ pub struct ScopedAppendSession {
 {
     let LiveAppendSession { session, wire } = s.append_session(config)?
     let writer = ScopedAppendSession { inner: std.sync.Mutex.new(move session), flag: s.client.flag.share(),
-        ready: std.sync.WaitFlag.new(), interrupted: std.sync.WaitFlag.new() }
+        context: wire.context.clone(), ready: std.sync.WaitFlag.new(), interrupted: std.sync.WaitFlag.new() }
     defer ScopedAppendSession.release(move writer)
     // The fork borrows the linear wire exclusively. Callers only lock batch state.
     let transport = std.sync.Mutex.new(move wire)
@@ -233,7 +244,10 @@ pub struct ScopedAppendSession {
             }
         }
         defer std.tasks.Task.join_ok(move worker)
-        defer writer.finish()
+        defer {
+            if std.tasks.scope_cancelled() { writer.abort() }
+            else { writer.finish() }
+        }
         if writer.state().failure is .Some(error) { fail error }
         body(writer)?
     }
@@ -242,7 +256,7 @@ pub struct ScopedAppendSession {
 }
 
 priv fn ScopedAppendSession.release(move writer: ScopedAppendSession) {
-    let ScopedAppendSession { inner, ready, interrupted, flag } = move writer
+    let ScopedAppendSession { inner, ready, interrupted, flag, .. } = move writer
     std.sync.Shared.release_atomic(move flag)
     std.sync.WaitFlag.close(move ready)
     std.sync.WaitFlag.close(move interrupted)
@@ -250,7 +264,7 @@ priv fn ScopedAppendSession.release(move writer: ScopedAppendSession) {
 }
 
 priv fn ScopedAppendSession.stopping(writer: ScopedAppendSession) -> bool {
-    writer.interrupted.is_set() || s2.transport.closed(writer.flag) || std.tasks.scope_cancelled()
+    writer.interrupted.is_set() || s2.transport.closed(writer.flag)
 }
 
 priv fn ScopedAppendSession.finish(writer: ScopedAppendSession) {
@@ -275,6 +289,7 @@ pub fn ScopedAppendSession.submit(writer: ScopedAppendSession, move batch: s2.re
 {
     let (ticket, status) = writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
+        check_wait(writer.context, "submit")?
         let id = p.submit(move batch, s2.transport.now_seconds())
         (id, p.take_submission(id))
     }
@@ -283,9 +298,11 @@ pub fn ScopedAppendSession.submit(writer: ScopedAppendSession, move batch: s2.re
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
         status = writer.inner.with { mut p =>
             if writer.stopping() { p.abort() }
+            else if std.tasks.scope_cancelled() { let _ = p.cancel_submit(ticket, s2.transport.now_seconds()) }
             p.take_submission(ticket)
         }
     }
+    if status is .Canceled { fail cancelled_wait(writer.context, "submit") }
     require_accepted(status)?
     ticket
 }
@@ -315,6 +332,7 @@ pub fn ScopedAppendSession.wait(writer: ScopedAppendSession, ticket: u64) -> s2.
 {
     loop {
         if writer.try_wait(ticket)? is .Some(ack) { return move ack }
+        check_wait(writer.context, "wait")?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
@@ -336,6 +354,7 @@ pub fn ScopedAppendSession.flush(writer: ScopedAppendSession)
             if outcome is .Err(error) { fail error }
             return
         }
+        check_wait(writer.context, "flush")?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
@@ -354,6 +373,7 @@ pub fn ScopedAppendSession.close(writer: ScopedAppendSession) needs { std.sys.Cl
         let state = writer.state()
         if state.failure is .Some(error) { fail error }
         if state.status is .Closed { return }
+        check_wait(writer.context, "close")?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
@@ -389,7 +409,7 @@ priv fn ScopedAppendSession.receive_event(writer: ScopedAppendSession, wire: s2.
 }
 
 impl ScopedDrive for ScopedAppendSession {
-    fn shutdown(writer: Self) -> bool { writer.stopping() }
+    fn shutdown(writer: Self) -> bool { writer.stopping() || std.tasks.scope_cancelled() }
     fn interrupt(writer: Self) { writer.abort() }
     fn step(writer: Self, now: f64, receiving_error: bool, random: f64) -> Step { writer.on_step(now, receiving_error, random) }
     fn did_connect(writer: Self, now: f64) { writer.connected(now) }
@@ -398,6 +418,8 @@ impl ScopedDrive for ScopedAppendSession {
     { writer.receive_event(wire, event, now, random) }
 }
 
+// Only the transport task and the owner at scope exit see the writer's
+// cancellation scope. Other callers may be inside independent child scopes.
 priv trait ScopedDrive {
     fn shutdown(writer: Self) -> bool
     fn interrupt(writer: Self)
@@ -411,6 +433,7 @@ priv fn run_writer<W: ?Discard + ScopedDrive>(writer: W, mut wire: s2.transport.
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     loop {
+        if writer.shutdown() { writer.interrupt(); wire.reset(); return }
         let now = s2.transport.now_seconds()
         let Step { closed, action, wake, write_deadline } = writer.step(now, wire.receiving_error(), jitter())
         // Selection and I/O are separate. Shutdown may have settled the

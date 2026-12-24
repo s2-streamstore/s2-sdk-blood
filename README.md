@@ -214,8 +214,13 @@ Use `flush()` to send a producer's partial batch and wait for all work
 accepted so far. Call `close()` to stop acceptance and drain writes, or
 `abort()` to interrupt them. You can still inspect settled tickets. Leaving
 the scope drains accepted writes even when the callback fails. The callback
-error takes precedence over a drain error. Canceling the scope or closing
-the client aborts pending work.
+error takes precedence over a drain error.
+
+Canceling a nested task scope interrupts its pending waits with
+`AbortedError`. A canceled submission accepts nothing. An accepted ticket
+remains usable from the enclosing scope. If you cancel the wait for
+`close()`, the writer continues draining and you can call `close()` again.
+Canceling the owning scope or closing the client aborts pending work.
 
 For manual control, use `stream.producer()` for records or
 `stream.append_session()` for prepared batches. They make progress during

@@ -251,6 +251,7 @@ priv fn exercise()
     require(closed is .Err(.AbortedError { .. }), "closed client")?
     drain_short_scopes(stream)?
     scoped_batches(stream)?
+    cancel_ticket_wait(stream)?
     basin.delete_stream(events)?
     stream_deleted = true
     client.delete_basin(name)?
@@ -423,4 +424,32 @@ priv fn scoped_batches(stream: s2.S2Stream)
         require((try writer.close()) is .Err(.SeqNumMismatchError { .. }), "close lost rejection")?
     }
     require(rejected is .Err(.SeqNumMismatchError { .. }), "scope exit lost rejection")?
+}
+
+// spec: r1 T8, A6
+priv fn cancel_inner_wait(writer: s2.ScopedProducer, ticket: u64)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { s2.errors.S2Error }
+{
+    scope {
+        let token = std.tasks.scope_token()
+        std.tasks.CancelToken.cancel(token)
+        require((try writer.wait(ticket)) is .Err(.AbortedError { context }) && context.operation == "producer.wait", "wait was not canceled")?
+        require((try writer.submit(record("canceled before acceptance")?)) is .Err(.AbortedError { .. }), "canceled submit was accepted")?
+        require(writer.state().status is .Open && !writer.forget(ticket) && writer.try_wait(ticket)?.is_none(), "inspection aborted the producer")?
+    }
+    require(writer.state().status is .Open && writer.try_wait(ticket)?.is_none(), "canceling a wait aborted the producer")?
+}
+
+priv fn cancel_ticket_wait(stream: s2.S2Stream)
+    needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { s2.errors.S2Error }
+{
+    let start = stream.check_tail()?.seq_num
+    stream.with_producer(.{ linger: 30.0, match_seq_num: .Some(start), fencing_token: .Some("lite-fence") }) { writer =>
+        let ticket = writer.submit(record("cancel only the wait")?)?
+        cancel_inner_wait(writer, ticket)?
+        writer.flush()?
+        require(writer.wait(ticket)?.seq_num == start, "ticket lost after cancellation")?
+    }?
+    require(stream.check_tail()?.seq_num == start + 1, "canceled wait lost or duplicated the write")?
 }

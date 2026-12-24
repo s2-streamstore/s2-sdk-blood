@@ -868,6 +868,31 @@ priv fn pipeline_check(value: bool) fails { s2.errors.S2Error } {
     if !value { fail s2.errors.validation("pipeline", "unexpected session outcome") }
 }
 
+// spec: r1 A4c, A6, A7, A8a, T8
+priv fn cancel_batch_waits(writer: s2.ScopedAppendSession, ticket: u64)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { s2.errors.S2Error }
+{
+    let batch = s2.records.AppendBatch.new([s2.records.AppendRecord.new(b"never accepted".to_vec())?])?
+    scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork {
+            std.sys.Clock.sleep(std.time.nanos(15_000_000))
+            token.cancel()
+        }
+        defer std.tasks.Task.join_ok(move cancel)
+        let result = try writer.submit(move batch)
+        pipeline_check(result is .Err(.AbortedError { context }) && context.operation == "append_session.submit" &&
+            context.basin == .Some("examples") && context.stream == .Some("events"))?
+        pipeline_check(writer.state().status is .Open && writer.try_wait(ticket)?.is_none() && !writer.forget(ticket))?
+        pipeline_check((try writer.wait(ticket)) is .Err(.AbortedError { .. }))?
+        pipeline_check((try writer.flush()) is .Err(.AbortedError { .. }))?
+        pipeline_check(writer.state().status is .Open)?
+        pipeline_check((try writer.close()) is .Err(.AbortedError { .. }))?
+    }
+    let state = writer.state()
+    pipeline_check(state.status is .Closing && state.unacked_batches == 2 && writer.try_wait(ticket)?.is_none())?
+}
+
 priv fn pipeline_client(port: u16, producer: bool, close_client: bool, received: std.sync.WaitFlag, reset: std.sync.WaitFlag)
     -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -895,12 +920,13 @@ priv fn pipeline_client(port: u16, producer: bool, close_client: bool, received:
         }
         return result is .Err(.AbortedError { .. })
     }
-    let result = try stream.with_append_session() { writer =>
+    let result = try stream.with_append_session(.Some(.{ max_unacked_batches: 2 })) { writer =>
         let a = writer.submit(s2.records.AppendBatch.new([s2.records.AppendRecord.new(b"one".to_vec())?])?)?
         let b = writer.submit(s2.records.AppendBatch.new([s2.records.AppendRecord.new(b"two".to_vec())?])?)?
         pipeline_check(received.wait_timeout(3_000_000_000))?
         pipeline_check(writer.state().unacked_batches == 2 && writer.try_wait(a)?.is_none())?
         pipeline_check(!writer.forget(b))?
+        if !close_client { cancel_batch_waits(writer, a)? }
         if close_client { client.close() } else { writer.abort() }
         pipeline_check(reset.wait_timeout(3_000_000_000))?
         pipeline_check((try writer.wait(a)) is .Err(.AbortedError { .. }))?
