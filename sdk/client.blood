@@ -528,6 +528,9 @@ pub fn LiveAppendSession.drive(mut live: LiveAppendSession, budget_ms: u64 = 20)
         live.wire.reset()
         return
     }
+    // The last ack can settle a close whose caller stopped waiting.
+    // A manual driver can stop as soon as it observes the closed state.
+    defer { if live.session.closed().is_some() { live.wire.reset() } }
     let now = s2.transport.now_seconds()
     if !live.wire.receiving_error() { live.session.advance(now, jitter()) }
     if live.session.next_action(now) is .Some(action) {
@@ -552,6 +555,9 @@ pub fn LiveProducer.drive(mut live: LiveProducer, budget_ms: u64 = 20) needs { s
         live.wire.reset()
         return
     }
+    // The last ack can settle a close whose caller stopped waiting.
+    // A manual driver can stop as soon as it observes the closed state.
+    defer { if live.producer.closed().is_some() { live.wire.reset() } }
     let now = s2.transport.now_seconds()
     if !live.wire.receiving_error() { live.producer.advance(now, jitter())? }
     if live.producer.next_action(now) is .Some(action) {

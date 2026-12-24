@@ -226,7 +226,10 @@ priv fn serve_append(move peer: std.os.Fd) -> Result<bool, str>
     try { .Ok(serve_append_run(mut sock)?) } catch { _ => .Err("append exchange failed") }
 }
 
-priv fn append_live(port: u16, reset: std.sync.WaitFlag) -> Result<bool, str>
+@derive(Copy)
+priv enum ClosePath { Direct, ResumeBatch, ResumeProducer }
+
+priv fn append_live(port: u16, reset: std.sync.WaitFlag, path: ClosePath) -> Result<bool, str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     try {
@@ -237,10 +240,26 @@ priv fn append_live(port: u16, reset: std.sync.WaitFlag) -> Result<bool, str>
         defer s2.S2Basin.release(move basin)
         let stream = basin.stream("events")?
         defer s2.S2Stream.release(move stream)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        if path is .ResumeProducer {
+            let writer = stream.producer(.{ linger: 30.0 })?
+            defer s2.LiveProducer.release(move writer)
+            let ticket = writer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
+            if !((try writer.close(.Some(stop))) is .Err(.AbortedError { .. })) { return .Err("expected canceled close") }
+            while writer.state().status is .Closing && std.sys.Clock.now() < deadline { writer.drive()? }
+            if !reset.wait_timeout(3_000_000_000) { return .Err("producer did not reset on final ack") }
+            return .Ok(writer.state().status is .Closed && writer.wait(ticket)?.seq_num == 1)
+        }
         let live = stream.append_session()?
         defer s2.LiveAppendSession.release(move live)
         let id = live.submit(batch()?)?
-        live.close()?
+        if path is .ResumeBatch {
+            if !((try live.close(.Some(stop))) is .Err(.AbortedError { .. })) { return .Err("expected canceled close") }
+            while live.state().status is .Closing && std.sys.Clock.now() < deadline { live.drive() }
+        } else { live.close()? }
         // Keep the handle alive until the peer confirms the reset. release()
         // would otherwise conceal a close that forgot about the transport.
         if !reset.wait_timeout(3_000_000_000) { return .Err("no reset after close") }
@@ -324,24 +343,26 @@ test "pooled unary HTTP keeps a 409 when the peer stalls during the body" {
     }
 }
 
-// spec: r1 A1, A6, A8a, C7, T10
+// spec: r1 A1, A6, A8a, C7, T8, T10
 test "live HTTP2 s2s append session frame round trip" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
         std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks }
     {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
-        defer { std.sys.Net.close(move listener) ?? () }
-        let port = std.sys.Net.local_port(listener)?
-        let reset = std.sync.WaitFlag.new()
-        defer std.sync.WaitFlag.close(move reset)
-        scope {
-            let client: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork { append_live(port, reset) }
-            let accepted = accept_peer(listener)
-            let server = match move accepted { .Some(peer) => serve_append(move peer), .None => Result<bool, str>.Err("no peer") }
-            if server is .Ok(true) { reset.notify_all() }
-            let result = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client)
-            assert server is .Ok(true)
-            assert result is .Ok(.Ok(true))
+        for path in [ClosePath.Direct, ClosePath.ResumeBatch, ClosePath.ResumeProducer] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            let reset = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move reset)
+            scope {
+                let client: std.tasks.Task<Result<bool, str>, std.tasks.NoError> = fork { append_live(port, reset, path) }
+                let accepted = accept_peer(listener)
+                let server = match move accepted { .Some(peer) => serve_append(move peer), .None => Result<bool, str>.Err("no peer") }
+                if server is .Ok(true) { reset.notify_all() }
+                let result = std.tasks.Task.join<Result<bool, str>, std.tasks.NoError>(move client)
+                assert server is .Ok(true)
+                assert result is .Ok(.Ok(true))
+            }
         }
     }
 }
