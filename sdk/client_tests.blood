@@ -1164,3 +1164,32 @@ test "a reader stopped before its first pull keeps the first reason across clien
         assert (try late.poll_event()) is .Err(.AbortedError { .. })
     }
 }
+
+
+// spec: r1 C11, C12, R9d
+test "closing a shared client in a sibling task stops a reader and rejects future sessions" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let client = s2.S2Client.new("test")?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let stream = basin.stream("events")?
+        defer s2.S2Stream.release(move stream)
+        let reader = stream.read_session(s2.read_session.Query.from_tail())?
+        defer s2.LiveReadSession.release(move reader)
+        scope {
+            let closer = fork { client.close() }
+            std.tasks.Task.join_ok(move closer)
+            let rejected = fork {
+                match move (try stream.read_session(s2.read_session.Query.from_tail())) {
+                    .Ok(extra) => { s2.LiveReadSession.release(move extra); false },
+                    .Err(error) => error is .ClientClosedError { .. },
+                }
+            }
+            let closed = std.tasks.Task.join_ok(move rejected)
+            assert closed
+            assert !reader.state().is_open
+            assert (try reader.next_record()) is .Err(.AbortedError { .. })
+        }
+    }
+}

@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- Allow `fork` to borrow a client, basin, or stream handle.
 - Stop unary retries when the task is canceled during backoff.
 - Report the current retry count on decoding, validation, and session errors, and reset it after successful acknowledgments, read batches, or heartbeats on the same connection.
 - Keep the HTTP error status when unary or streaming error bodies time out or are truncated, and discard incomplete error bodies instead of parsing partial JSON.

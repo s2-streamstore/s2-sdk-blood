@@ -101,7 +101,7 @@ pub fn main() fails { s2.errors.S2Error } {
 
 `http.Client.Host` provides Blood's task pool, DNS, system services, and a pooled HTTPS client. If your app already provides those services, supply `http.Client.Live` inside that scope instead. For local plaintext HTTP against S2 Lite, see [`examples/quickstart.blood`](examples/quickstart.blood).
 
-Call `client.close()` to shut down the client and its sessions. Releasing a client, basin, or stream handle alone leaves existing sessions usable.
+You can share client, basin, and stream handles across tasks. Call `client.close()` to shut down the client and its sessions. Releasing a handle alone leaves existing sessions usable.
 
 ### Streaming writes
 
