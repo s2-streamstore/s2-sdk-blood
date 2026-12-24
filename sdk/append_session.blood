@@ -34,6 +34,7 @@ pub struct State {
 priv struct Entry {
     priv batch: Option<s2.records.AppendBatch>,
     priv submission: Submission,
+    priv caller_admits: bool = false,
     priv outcome: Option<Result<s2.proto.AppendAck, s2.errors.S2Error>> = .None,
     priv uncertain: bool = false,
 }
@@ -108,13 +109,14 @@ pub fn AppendSession.closed(s: AppendSession) -> Option<Result<(), s2.errors.S2E
     .None
 }
 
-priv fn AppendSession.accept_waiters(mut s: AppendSession, now: f64) {
+priv fn AppendSession.accept_waiters(mut s: AppendSession, now: f64, caller: Option<u64> = .None) {
     if !(s.state.status is .Open) { return }
     for i in s.next_waiter..s.next_ticket {
         let .Some(entry) = s.entries.get_view(i) else { continue }
         let .Some(batch) = entry.batch else { continue }
         let bytes = batch.metered_bytes()
-        if s.state.unacked_batches == s.config.max_unacked_batches || bytes > s.config.max_unacked_bytes - s.state.unacked_bytes {
+        if (entry.caller_admits && caller != .Some(i)) ||
+            s.state.unacked_batches == s.config.max_unacked_batches || bytes > s.config.max_unacked_bytes - s.state.unacked_bytes {
             s.next_waiter = i
             return
         }
@@ -129,17 +131,24 @@ priv fn AppendSession.accept_waiters(mut s: AppendSession, now: f64) {
     s.next_waiter = s.next_ticket
 }
 
-pub fn AppendSession.submit(mut s: AppendSession, move batch: s2.records.AppendBatch, now: f64) -> u64 {
+/// A queued submission with caller_admits set waits for resume_submit even
+/// when capacity returns. The caller checks cancellation before resuming.
+pub fn AppendSession.submit(mut s: AppendSession, move batch: s2.records.AppendBatch, now: f64, caller_admits: bool = false) -> u64 {
     let id = s.next_ticket
     s.next_ticket += 1
     if s.state.status is .Open {
-        s.entries.insert(id, Entry { batch: .Some(batch), submission: .Waiting })
-        s.accept_waiters(now)
+        s.entries.insert(id, Entry { batch: .Some(batch), submission: .Waiting, caller_admits })
+        s.accept_waiters(now, .Some(id))
     } else {
         let error = s2.errors.S2Error.close_session(s.context, s.state.failure)
         s.entries.insert(id, Entry { batch: .None, submission: .Rejected(error) })
     }
     id
+}
+
+/// Try to admit this waiter in FIFO order. Called under the same lock as the cancellation check.
+pub fn AppendSession.resume_submit(mut s: AppendSession, id: u64, now: f64) {
+    s.accept_waiters(now, .Some(id))
 }
 
 pub fn AppendSession.cancel_submit(mut s: AppendSession, id: u64, now: f64) -> bool {

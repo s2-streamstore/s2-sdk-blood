@@ -165,3 +165,51 @@ test "inline producer fork fails before calling the body" {
         assert other is .Err(error) && error.message() == "with_append_session: requires an available worker thread"
     }
 }
+
+// spec: r1 A4a, A4c, T8
+// Reproduce the interleaving without a timer: cancellation fires while the
+// submitter is asleep and the worker sees the first ack before it wakes.
+test "an ack cannot accept a canceled queued submission on the caller's behalf" {
+    let context = s2.errors.Context { operation: "append" }
+    let options = s2.append_session.Config { max_unacked_batches: 1 }
+    let s = s2.append_session.AppendSession.new(options, context)?
+    let batch = s2.records.AppendBatch.new([record()?])?
+    let _ = s.submit(batch.clone(), 0.0, true)
+    let canceled = s.submit(batch.clone(), 0.0, true)
+    let last = s.submit(move batch, 0.0, true)
+    assert s.next_action(0.0) is .Some(.Open { .. })
+    s.establish(0.0)
+    assert s.next_action(0.0) is .Some(.Send(_))
+    s.ack(ack(0, 1), false, 0.1)
+    s.resume_submit(last, 0.2)
+    assert s.submission(canceled) is .Waiting && s.submission(last) is .Waiting
+    assert s.state().unacked_batches == 0 && s.next_action(0.2).is_none()
+    assert s.cancel_submit(canceled, 0.3)
+    assert s.take_submission(canceled) is .Canceled
+    s.resume_submit(last, 0.3)
+    assert s.submission(last) is .Accepted && s.state().unacked_batches == 1
+    assert s.next_action(0.3) is .Some(.Send(_))
+    assert !s.cancel_submit(last, 0.4)
+    s.ack(ack(1, 2), false, 0.4)
+    assert s.state().acked_batches == 2
+
+    let p = s2.producer.Producer.new(.{ max_batch_records: 1, match_seq_num: .Some(0) }, options, context)?
+    let _ = p.submit(record()?, 0.0, true)
+    let canceled = p.submit(record()?, 0.0, true)
+    let last = p.submit(record()?, 0.0, true)
+    assert p.next_action(0.0) is .Some(.Open { .. })
+    p.establish(0.0)
+    assert p.next_action(0.0) is .Some(.Send(_))
+    p.ack(ack(0, 1), false, 0.1)
+    p.resume_submit(last, 0.2)
+    assert p.submission(canceled) is .Waiting && p.submission(last) is .Waiting
+    assert p.state().unacked_records == 0 && p.next_action(0.2).is_none()
+    assert p.cancel_submit(canceled, 0.3)
+    assert p.take_submission(canceled) is .Canceled
+    p.resume_submit(last, 0.3)
+    assert p.submission(last) is .Accepted && p.state().unacked_records == 1
+    assert p.next_action(0.3) is .Some(.Send(sent)) && sent.match_seq_num() == .Some(1)
+    assert !p.cancel_submit(last, 0.4)
+    p.ack(ack(1, 2), false, 0.4)
+    assert p.state().acked_records == 2
+}

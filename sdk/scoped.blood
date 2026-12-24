@@ -81,7 +81,7 @@ pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.App
     let (ticket, status) = writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
         check_wait(writer.context, "submit")?
-        let id = p.submit(move record, s2.transport.now_seconds())
+        let id = p.submit(move record, s2.transport.now_seconds(), true)
         (id, p.take_submission(id))
     }
     if status is .Accepted && !writer.ready.is_set() { writer.ready.notify_all() }
@@ -90,6 +90,7 @@ pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.App
         status = writer.inner.with { mut p =>
             if writer.stopping() { p.abort() }
             else if std.tasks.scope_cancelled() { let _ = p.cancel_submit(ticket, s2.transport.now_seconds()) }
+            else { p.resume_submit(ticket, s2.transport.now_seconds()) }
             p.take_submission(ticket)
         }
     }
@@ -290,7 +291,7 @@ pub fn ScopedAppendSession.submit(writer: ScopedAppendSession, move batch: s2.re
     let (ticket, status) = writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
         check_wait(writer.context, "submit")?
-        let id = p.submit(move batch, s2.transport.now_seconds())
+        let id = p.submit(move batch, s2.transport.now_seconds(), true)
         (id, p.take_submission(id))
     }
     if status is .Accepted && !writer.ready.is_set() { writer.ready.notify_all() }
@@ -299,6 +300,7 @@ pub fn ScopedAppendSession.submit(writer: ScopedAppendSession, move batch: s2.re
         status = writer.inner.with { mut p =>
             if writer.stopping() { p.abort() }
             else if std.tasks.scope_cancelled() { let _ = p.cancel_submit(ticket, s2.transport.now_seconds()) }
+            else { p.resume_submit(ticket, s2.transport.now_seconds()) }
             p.take_submission(ticket)
         }
     }

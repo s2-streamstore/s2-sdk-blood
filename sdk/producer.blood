@@ -8,6 +8,7 @@ pub struct RecordAck {
 priv struct RecordEntry {
     priv record: Option<s2.records.AppendRecord>,
     priv submission: s2.append_session.Submission,
+    priv caller_admits: bool = false,
     priv batch: Option<u64>,
     priv offset: u64,
 }
@@ -132,11 +133,12 @@ priv fn Producer.accept(mut p: Producer, id: u64, record: s2.records.AppendRecor
     true
 }
 
-priv fn Producer.pump(mut p: Producer, now: f64) {
+priv fn Producer.pump(mut p: Producer, now: f64, caller: Option<u64> = .None) {
     while p.waiting < p.next_ticket && p.session.state().status is .Open {
         let id = p.waiting
         let .Some(entry) = p.entries.get_view(id) else { p.waiting += 1; continue }
         let .Some(record) = entry.record else { p.waiting += 1; continue }
+        if entry.caller_admits && caller != .Some(id) { break }
         let state = p.state()
         if state.unacked_batches == p.batch_capacity || record.metered_bytes() > p.capacity - state.unacked_bytes { break }
         let pending = record.clone()
@@ -151,7 +153,9 @@ priv fn Producer.pump(mut p: Producer, now: f64) {
     }
 }
 
-pub fn Producer.submit(mut p: Producer, move record: s2.records.AppendRecord, now: f64) -> u64 {
+/// A queued submission with caller_admits set waits for resume_submit even
+/// when capacity returns. The caller checks cancellation before resuming.
+pub fn Producer.submit(mut p: Producer, move record: s2.records.AppendRecord, now: f64, caller_admits: bool = false) -> u64 {
     let id = p.next_ticket
     p.next_ticket += 1
     let state = p.session.state()
@@ -164,9 +168,14 @@ pub fn Producer.submit(mut p: Producer, move record: s2.records.AppendRecord, no
         s2.append_session.Submission.Waiting
     }
     let pending: Option<s2.records.AppendRecord> = if submission is .Waiting { .Some(record) } else { .None }
-    p.entries.insert(id, RecordEntry { record: pending, submission, batch: .None, offset: 0 })
-    p.pump(now)
+    p.entries.insert(id, RecordEntry { record: pending, submission, caller_admits, batch: .None, offset: 0 })
+    p.pump(now, .Some(id))
     id
+}
+
+/// Try to admit this waiter in FIFO order. Called under the same lock as the cancellation check.
+pub fn Producer.resume_submit(mut p: Producer, id: u64, now: f64) {
+    p.pump(now, .Some(id))
 }
 
 pub fn Producer.cancel_submit(mut p: Producer, id: u64, now: f64) -> bool {
