@@ -1,6 +1,6 @@
 namespace s2
 
-/// A producer borrowed for the duration of a with_producer call.
+/// Producer handle available inside a with_producer callback.
 pub struct ScopedProducer {
     priv inner: std.sync.Mutex<s2.producer.Producer>,
     priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -9,7 +9,7 @@ pub struct ScopedProducer {
     priv interrupted: std.sync.WaitFlag,
 }
 
-/// Drain accepted records on return or application failure. The application error takes precedence.
+/// Run a callback with a background producer. Drains accepted records on exit; callback errors take precedence.
 @inline pub fn S2Stream.with_producer<T>(s: S2Stream, batching: s2.records.BatchingConfig = s2.records.BatchingConfig {},
     config: Option<s2.append_session.Config> = .None, body: |ScopedProducer| -> T from { body } fails E)
     -> T needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -66,7 +66,7 @@ priv fn ScopedProducer.finish(writer: ScopedProducer) needs { std.sys.Clock } {
     writer.ready.notify_all()
 }
 
-/// Inspect acknowledgment and capacity counters without waiting on network I/O.
+/// Return acknowledgment and capacity counters without waiting on network I/O.
 pub fn ScopedProducer.state(writer: ScopedProducer) -> s2.append_session.State {
     writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
@@ -74,7 +74,7 @@ pub fn ScopedProducer.state(writer: ScopedProducer) -> s2.append_session.State {
     }
 }
 
-/// Accept a record, waiting for capacity when necessary.
+/// Submit a record, waiting for capacity if needed.
 pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.AppendRecord) -> u64
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
@@ -99,7 +99,7 @@ pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.App
     ticket
 }
 
-/// Inspect a ticket without waiting for the worker. None means it is still pending.
+/// Check a ticket without waiting on the worker. Returns None while pending.
 pub fn ScopedProducer.try_wait(writer: ScopedProducer, ticket: u64) -> Option<s2.producer.RecordAck>
     fails { s2.errors.S2Error }
 {
@@ -110,7 +110,7 @@ pub fn ScopedProducer.try_wait(writer: ScopedProducer, ticket: u64) -> Option<s2
     }
 }
 
-/// Drop a settled ticket. Pending and unknown tickets are left alone and return false.
+/// Discard a settled ticket to free its result. Returns false if pending or unknown.
 pub fn ScopedProducer.forget(writer: ScopedProducer, ticket: u64) -> bool {
     writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
@@ -118,7 +118,7 @@ pub fn ScopedProducer.forget(writer: ScopedProducer, ticket: u64) -> bool {
     }
 }
 
-/// Wait for a ticket in any order. Repeated waits return the same outcome.
+/// Wait for a ticket in any order. Repeated calls return the same result.
 pub fn ScopedProducer.wait(writer: ScopedProducer, ticket: u64) -> s2.producer.RecordAck
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
@@ -129,7 +129,7 @@ pub fn ScopedProducer.wait(writer: ScopedProducer, ticket: u64) -> s2.producer.R
     }
 }
 
-/// Send the partial batch and wait for all records accepted so far.
+/// Send any buffered batch and wait for all accepted records to be acknowledged.
 pub fn ScopedProducer.flush(writer: ScopedProducer)
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
@@ -151,14 +151,14 @@ pub fn ScopedProducer.flush(writer: ScopedProducer)
     }
 }
 
-/// Abort the writer. Already settled tickets retain their original outcomes.
+/// Abort the writer. Already settled tickets keep their results.
 pub fn ScopedProducer.abort(writer: ScopedProducer) {
     writer.interrupted.notify_all()
     writer.inner.with { mut w => w.abort() }
     writer.ready.notify_all()
 }
 
-/// Stop acceptance and wait for the outstanding acknowledgments.
+/// Stop accepting writes and wait for outstanding acknowledgments.
 pub fn ScopedProducer.close(writer: ScopedProducer) needs { std.sys.Clock } fails { s2.errors.S2Error } {
     writer.finish()
     loop {
@@ -210,7 +210,7 @@ impl ScopedDrive for ScopedProducer {
     { writer.receive_event(wire, event, now, random) }
 }
 
-/// A batch writer borrowed for the duration of a with_append_session call.
+/// Batch writer handle available inside a with_append_session callback.
 pub struct ScopedAppendSession {
     priv inner: std.sync.Mutex<s2.append_session.AppendSession>,
     priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -219,7 +219,7 @@ pub struct ScopedAppendSession {
     priv interrupted: std.sync.WaitFlag,
 }
 
-/// Drain accepted batches on return or application failure. The application error takes precedence.
+/// Run a callback with a background append session. Drains accepted batches on exit; callback errors take precedence.
 @inline pub fn S2Stream.with_append_session<T>(s: S2Stream,
     config: Option<s2.append_session.Config> = .None, body: |ScopedAppendSession| -> T from { body } fails E)
     -> T needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -276,7 +276,7 @@ priv fn ScopedAppendSession.finish(writer: ScopedAppendSession) {
     writer.ready.notify_all()
 }
 
-/// Inspect acknowledgment and capacity counters without waiting on network I/O.
+/// Return acknowledgment and capacity counters without waiting on network I/O.
 pub fn ScopedAppendSession.state(writer: ScopedAppendSession) -> s2.append_session.State {
     writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
@@ -284,7 +284,7 @@ pub fn ScopedAppendSession.state(writer: ScopedAppendSession) -> s2.append_sessi
     }
 }
 
-/// Accept a batch, waiting for capacity when necessary.
+/// Submit a batch, waiting for capacity if needed.
 pub fn ScopedAppendSession.submit(writer: ScopedAppendSession, move batch: s2.records.AppendBatch) -> u64
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
@@ -309,7 +309,7 @@ pub fn ScopedAppendSession.submit(writer: ScopedAppendSession, move batch: s2.re
     ticket
 }
 
-/// Inspect a ticket without waiting for the worker. None means it is still pending.
+/// Check a ticket without waiting on the worker. Returns None while pending.
 pub fn ScopedAppendSession.try_wait(writer: ScopedAppendSession, ticket: u64) -> Option<s2.proto.AppendAck>
     fails { s2.errors.S2Error }
 {
@@ -320,7 +320,7 @@ pub fn ScopedAppendSession.try_wait(writer: ScopedAppendSession, ticket: u64) ->
     }
 }
 
-/// Drop a settled ticket. Pending and unknown tickets are left alone and return false.
+/// Discard a settled ticket to free its result. Returns false if pending or unknown.
 pub fn ScopedAppendSession.forget(writer: ScopedAppendSession, ticket: u64) -> bool {
     writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
@@ -328,7 +328,7 @@ pub fn ScopedAppendSession.forget(writer: ScopedAppendSession, ticket: u64) -> b
     }
 }
 
-/// Wait for a ticket in any order. Repeated waits return the same outcome.
+/// Wait for a ticket in any order. Repeated calls return the same result.
 pub fn ScopedAppendSession.wait(writer: ScopedAppendSession, ticket: u64) -> s2.proto.AppendAck
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
@@ -339,7 +339,7 @@ pub fn ScopedAppendSession.wait(writer: ScopedAppendSession, ticket: u64) -> s2.
     }
 }
 
-/// Wait for all batches accepted so far.
+/// Wait for all accepted batches to be acknowledged.
 pub fn ScopedAppendSession.flush(writer: ScopedAppendSession)
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
@@ -361,14 +361,14 @@ pub fn ScopedAppendSession.flush(writer: ScopedAppendSession)
     }
 }
 
-/// Abort the writer. Already settled tickets retain their original outcomes.
+/// Abort the writer. Already settled tickets keep their results.
 pub fn ScopedAppendSession.abort(writer: ScopedAppendSession) {
     writer.interrupted.notify_all()
     writer.inner.with { mut w => w.abort() }
     writer.ready.notify_all()
 }
 
-/// Stop acceptance and wait for the outstanding acknowledgments.
+/// Stop accepting writes and wait for outstanding acknowledgments.
 pub fn ScopedAppendSession.close(writer: ScopedAppendSession) needs { std.sys.Clock } fails { s2.errors.S2Error } {
     writer.finish()
     loop {

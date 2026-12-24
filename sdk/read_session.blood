@@ -5,17 +5,17 @@ pub struct Query {
     pub stop: s2.numbers.ReadStop = s2.numbers.ReadStop {},
 }
 
-/// Start at a sequence number. Without a stop condition a session follows the stream.
+/// Start at a sequence number. Without a stop condition, the session follows the stream.
 pub fn Query.from_seq_num(seq_num: u64, stop: s2.numbers.ReadStop = s2.numbers.ReadStop {}) -> Query {
     Query { start: .{ position: .SeqNum(seq_num) }, stop }
 }
 
-/// Start at the first record at or after a timestamp in milliseconds.
+/// Start at the first record at or after a timestamp (in milliseconds).
 pub fn Query.from_timestamp(timestamp: u64, stop: s2.numbers.ReadStop = s2.numbers.ReadStop {}) -> Query {
     Query { start: .{ position: .Timestamp(timestamp) }, stop }
 }
 
-/// Follow new records, optionally starting a number of records before the tail.
+/// Start at the tail (or offset records before it) and follow new records.
 pub fn Query.from_tail(offset: u64 = 0, stop: s2.numbers.ReadStop = s2.numbers.ReadStop {}) -> Query {
     Query { start: .{ position: .TailOffset(offset) }, stop }
 }

@@ -58,7 +58,7 @@ pub struct EnsureBasinRequest {
     pub location: Option<str> = .None,
 }
 
-/// Resource returned by an ensure operation, together with the last attempt's result.
+/// Result of an ensure call: the resource info and whether it was created, updated, or unchanged.
 pub struct EnsureOutput<T> {
     pub info: T,
     pub result: ProvisionResult,
