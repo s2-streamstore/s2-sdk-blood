@@ -12,31 +12,21 @@
 
 </div>
 
-A Blood 0.0.19 library for [S2](https://s2.dev/), exposed under the `s2` namespace.
-`S2Client`, `S2Basin`, and `S2Stream` provide unary tail checks, appends, and
-reads, plus management APIs for basins, streams, access tokens, network policies,
-and metrics. The package also provides `AppendSession`, `Producer`,
-`ReadSession`, `Batcher`, and `BatchAccumulator`, with live `s2s` streaming over
-HTTP/2 and codecs for the `s2.v1` protobuf messages.
+Blood 0.0.19 SDK for [S2](https://s2.dev/). It covers management APIs, single-request appends and reads, and HTTP/2 streaming sessions under the `s2` namespace.
 
-The SDK targets [S2 SDK Specification, Revision 1 (Draft)](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md).
-See [known limitations](#known-limitations) and the [changelog](CHANGELOG.md).
+The SDK follows [S2 SDK Specification, Revision 1 (Draft)](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md). See the [changelog](CHANGELOG.md) and [limitations](#limitations) before using it.
 
-Try [Afterimage](https://github.com/s2-streamstore/afterimage), a native Blood
-pixel canvas built on this SDK. Draw in two windows, rewind the stream, and
-fork an earlier frame into a new stream. Its `./demo` script starts S2 Lite
-and both windows on macOS.
+For a full app built on this SDK, see [Afterimage](https://github.com/s2-streamstore/afterimage), a Blood pixel canvas that syncs two windows, rewinds history, and forks earlier frames into new streams.
 
-## Quick start with S2 Lite
+## Quick start
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
-and start [S2 Lite](https://github.com/s2-streamstore/s2#quickstart) with the S2 CLI:
+Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and start [S2 Lite](https://github.com/s2-streamstore/s2#quickstart) locally:
 
 ```sh
 s2 lite --bind-address 127.0.0.1 --port 8080
 ```
 
-In a second terminal, copy the exports printed by Lite:
+In another terminal, set the environment variables S2 Lite prints:
 
 ```sh
 export S2_ACCOUNT_ENDPOINT=http://localhost:8080
@@ -44,8 +34,7 @@ export S2_BASIN_ENDPOINT=http://localhost:8080
 export S2_ACCESS_TOKEN=ignored
 ```
 
-Download the [released starter](https://github.com/s2-streamstore/s2-sdk-blood/releases/latest)
-in a new directory:
+Download and run the starter project from the [latest release](https://github.com/s2-streamstore/s2-sdk-blood/releases/latest):
 
 ```sh
 curl -fsSLO https://github.com/s2-streamstore/s2-sdk-blood/releases/latest/download/hello-s2.tar.gz
@@ -54,30 +43,30 @@ blood pkg fetch
 blood run
 ```
 
-Expect `Read hello at sequence number 0`. The app creates and deletes its own
-basin and stream. You can also [run the examples from a checkout](#run-the-examples-against-s2-lite).
-If you're upgrading from v0.1.0, see the [upgrade notes](CHANGELOG.md#upgrading-from-010).
+It creates a temporary basin and stream, appends a record, reads it back, prints `Read hello at sequence number 0`, and cleans up.
 
-## Add S2 to an existing app
+Upgrading from v0.1.0? See the [upgrade notes](CHANGELOG.md#upgrading-from-010).
 
-Copy the `s2` and `http` dependencies and the three grants from the
-[starter manifest](starter/package.blood) into your `package.blood`.
-In a workspace, put the grants in `workspace.blood`. Keep one copy of each
-dependency and grant. Choose a [published tag](https://github.com/s2-streamstore/s2-sdk-blood/releases)
-and keep `path: "sdk"`. Blood requires the app to grant capabilities to
-transitive dependencies. The app also uses `http` directly to configure its transport.
+## Installation
 
-Run `blood pkg lock` and `blood check`, then commit `package.lock`. On a fresh
-checkout, run `blood pkg fetch`. To upgrade, change the tag and run
-`blood pkg lock` again.
+Copy the `s2` and `http` dependencies and the three capability grants from [`starter/package.blood`](starter/package.blood) into your `package.blood` (in a workspace, put the grants in `workspace.blood`).
 
-## Connect to S2
+Pick a [release tag](https://github.com/s2-streamstore/s2-sdk-blood/releases) and keep `path: "sdk"`. Blood requires apps to grant capabilities to transitive dependencies, and your app configures the `http` client directly.
 
-Set `S2_ACCESS_TOKEN` in the environment. For a custom service, set both
-`S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT`; otherwise the SDK uses the
-default S2 endpoints. Replace the basin and stream names below with existing
-resources. The example appends one record, reads from its sequence number,
-then reads the same record through an HTTP/2 session.
+Then lock and check your project:
+
+```sh
+blood pkg lock
+blood check
+```
+
+Commit `package.lock`, and run `blood pkg fetch` on fresh checkouts. To upgrade later, update the tag and re-run `blood pkg lock`.
+
+## Usage
+
+### Connect, append, and read
+
+Set `S2_ACCESS_TOKEN` to connect to S2. To target S2 Lite or another custom host, also set both `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT`.
 
 ```blood
 namespace examples.quickstart
@@ -96,6 +85,7 @@ pub fn main() fails { s2.errors.S2Error } {
 
         let record = s2.records.AppendRecord.new(b"hello".to_vec())?
         let position = stream.append_record(move record)?
+
         let query = s2.read_session.Query.from_seq_num(position.seq_num, .{ count: .Some(1) })
         let batch = stream.read(query)?
 
@@ -109,16 +99,85 @@ pub fn main() fails { s2.errors.S2Error } {
 }
 ```
 
-`http.Client.Host` supplies Blood's task pool, DNS, system services, and
-a pooled HTTP client for unary calls. If the app already provides those
-services, add `http.Client.Live` in that scope. Both use HTTPS by default.
-The [Lite example](examples/quickstart.blood) explicitly enables loopback
-and plaintext HTTP for local development.
+`http.Client.Host` provides Blood's task pool, DNS, system services, and a pooled HTTPS client. If your app already provides those services, supply `http.Client.Live` inside that scope instead. For local plaintext HTTP against S2 Lite, see [`examples/quickstart.blood`](examples/quickstart.blood).
 
-## Discover and provision resources
+### Streaming writes
 
-Page through matching streams without loading the full list into memory. A
-listing borrows its client or basin and fetches the first page on `next()`.
+Use `stream.with_producer()` to batch records in the background while your code does other work (requires `std.tasks.Tasks = std.tasks.PoolTasks` and `std.sys.Host`):
+
+```blood
+let ack = stream.with_producer() { producer =>
+    let ticket = producer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
+    let ack = producer.wait(ticket)?
+    let _ = producer.forget(ticket)
+    move ack
+}?
+```
+
+For pre-built batches, use `stream.with_append_session()`. Each ticket resolves to one `AppendAck` for the whole batch:
+
+```blood
+let ack = stream.with_append_session() { writer =>
+    let batch = s2.records.AppendBatch.new([
+        s2.records.AppendRecord.new(b"first".to_vec())?,
+        s2.records.AppendRecord.new(b"second".to_vec())?,
+    ])?
+    let ticket = writer.submit(move batch)?
+    writer.wait(ticket)?
+}?
+```
+
+- `submit()` waits when the write buffer is full. Check tickets in any order with `wait()` or `try_wait()`, and call `forget()` on settled tickets in long-lived sessions so old results aren't kept in memory.
+- Exiting the callback drains accepted writes (if the callback fails, its error takes precedence over a drain error). Use `flush()`, `close()`, or `abort()` for explicit control.
+- To share a writer across concurrent tasks, pass `s2.ScopedProducer` or `s2.ScopedAppendSession` to a named function (Blood 0.0.19 doesn't allow `fork` or `all` inside inline closures). Canceling a child task only cancels its own waits with `AbortedError`, without aborting the shared writer.
+
+If you want manual control without a background worker, use `stream.producer()` or `stream.append_session()`. They advance during `drive()`, `wait()`, `flush()`, `close()`, and backpressured `submit()` calls. Always call `close()` before releasing the handle so queued writes are drained:
+
+```blood
+let writer = stream.producer()?
+defer s2.LiveProducer.release(move writer)
+let ticket = writer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
+writer.close()?
+let ack = writer.wait(ticket)?
+```
+
+### Streaming reads
+
+Open a read session starting at a sequence number (`Query.from_seq_num(n)`), a millisecond timestamp (`Query.from_timestamp(ms)`), or the tail (`Query.from_tail()`, or `Query.from_tail(10)` for the last 10 records).
+
+Pass `.UntilCaughtUp` to stop at the current tail, then keep reading on the same session to follow new writes:
+
+```blood
+let reader = stream.read_session(s2.read_session.Query.from_seq_num(0))?
+defer s2.LiveReadSession.release(move reader)
+
+while reader.next_record(.UntilCaughtUp)? is .Some(record) {
+    std.sys.Stdio.write_out("Read sequence number ${record.position.seq_num}\n") catch {
+        _ => fail s2.errors.validation("example", "could not write output"),
+    }
+}
+let next = reader.next_record()?
+```
+
+All read methods share one cursor, so you can switch between them freely:
+
+- `next_record()` and `next_batch()` block for the next record or batch.
+- `next_event()` and `next_batch_event()` also return tail heartbeats while waiting for new records.
+- `poll_event(ms)` and `poll_batch_event(ms)` return a buffered event or run one transport step (useful in loops doing other work; keep network I/O off UI threads since connects and writes can take longer than `ms`).
+- `state()` returns the next sequence number, last observed tail, and open/caught-up flags.
+- `close()` and `abort()` stop an open reader and discard unread records (further reads fail with `SessionClosedError` or `AbortedError`).
+
+See [`examples/streaming.blood`](examples/streaming.blood) for a complete runnable example.
+
+### Canceling a wait
+
+Pass a `std.tasks.CancelSource` as the last argument to a read or writer wait, for example `reader.next_record(.Follow, .Some(stop))` or `writer.wait(ticket, .Some(stop))`. Calling `stop.cancel()` interrupts the wait with `AbortedError`. You can resume reading, wait for the same ticket, or call `close()` again to finish draining.
+
+Manual sessions check the signal between transport steps. Canceling the entire task during socket I/O can break the connection.
+
+### Management
+
+List resources lazily with `list_all_streams()`, `list_all_basins()`, `list_all_access_tokens()`, and `list_all_network_policies()`:
 
 ```blood
 let rooms = basin.list_all_streams(s2.types.ListOptions { prefix: .Some("afterimage/") })
@@ -127,26 +186,11 @@ while rooms.next()? is .Some(info) {
 }
 ```
 
-The client also exposes `list_all_basins()`, `list_all_access_tokens()`, and
-`list_all_network_policies()`. Pass `true` as the second argument to the basin
-or stream listing to include resources awaiting deletion. A page error ends
-iteration. Use `list_streams()` and the other single-page methods when you
-want to manage the cursor yourself.
+Pass `true` as the second argument on basin or stream listings to include resources pending deletion, or use single-page `list_*()` methods to handle pagination yourself.
 
-`client.ensure_basin()` and `basin.ensure_stream()` create a resource or
-replace its configuration. **Omitted settings revert to their defaults.**
-Use `reconfigure_basin()` or `reconfigure_stream()` to change specific fields.
-An ensure call returns `info` and the last attempt's `result` (`.Created`,
-`.Updated`, or `.Noop`).
+`client.ensure_basin()` and `basin.ensure_stream()` create a resource or replace its full configuration. Omitted settings reset to defaults; use `reconfigure_basin()` or `reconfigure_stream()` for partial changes. You can also list placement locations and view or set the account default with `list_locations()`, `get_default_location()`, and `set_default_location()`.
 
-Use `client.list_locations()` and `client.get_default_location()` to inspect
-placement options. `client.set_default_location(name)` affects new basins for
-the whole account.
-
-## Dates and metrics
-
-Use `std.time.Timestamp` for management dates and metrics. Stream record
-timestamps and positions stay in integer milliseconds.
+Management dates and metrics use `std.time.Timestamp`, while stream record timestamps stay integer milliseconds. Parse RFC 3339 timestamps with `s2.dates.parse_datetime()`, or convert Unix seconds from older metrics code with `s2.dates.from_metrics_seconds()`:
 
 ```blood
 let start = s2.dates.parse_datetime("2026-01-01T00:00:00Z")?
@@ -162,189 +206,25 @@ for metric in metrics.values {
 }
 ```
 
-Metrics queries floor dates to whole Unix seconds in the range `0..=4294967295`.
-Use `s2.dates.from_metrics_seconds(seconds)` to migrate an existing `u32`.
-Blood represents dates as signed nanoseconds since the Unix epoch, spanning
-part of 1677 through part of 2262. An invalid input to `parse_datetime` fails
-with `ValidationError`. A response date outside that range or needing more
-than nanosecond precision fails with `ProtocolError`.
+## Examples
 
-## Streaming
+With S2 Lite running and the [environment variables](#quick-start) set, run the examples and live test from a checkout:
 
-Use `stream.with_producer()` to batch writes while your code does other work.
-Provide `std.tasks.Tasks = std.tasks.PoolTasks` alongside `std.sys.Host`.
-The worker sends batches when full or when linger expires. It processes
-acknowledgments and frees capacity even while the caller is idle.
-
-```blood
-let ack = stream.with_producer() { producer =>
-    let ticket = producer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
-    let ack = producer.wait(ticket)?
-    let _ = producer.forget(ticket)
-    move ack
-}?
+```sh
+blood pkg fetch
+blood run examples.quickstart.main
+blood run examples.streaming.main
+BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 ```
 
-`submit` waits for capacity. Inspect tickets in any order. Repeated calls to
-`wait(ticket)` return the same result, including on failure. Call
-`forget(ticket)` when you no longer need the result. It returns `false` for
-pending or unknown tickets. A long-lived producer retains settled results
-until you forget them or release the producer.
+- [`examples/quickstart.blood`](examples/quickstart.blood): appends a record and reads it back by sequence number.
+- [`examples/streaming.blood`](examples/streaming.blood): writes records with `with_producer()` and `with_append_session()`, then reads them back over HTTP/2 until caught up.
 
-For prepared batches, use `stream.with_append_session()`. Each ticket
-returns one acknowledgment covering the entire batch.
+Each example creates and deletes its own temporary basin and stream. The live integration test runs automatically when `S2_ACCOUNT_ENDPOINT` is set and `S2_ACCESS_TOKEN=ignored`.
 
-```blood
-let ack = stream.with_append_session() { writer =>
-    let batch = s2.records.AppendBatch.new([
-        s2.records.AppendRecord.new(b"first".to_vec())?,
-        s2.records.AppendRecord.new(b"second".to_vec())?,
-    ])?
-    let ticket = writer.submit(move batch)?
-    writer.wait(ticket)?
-}?
-```
+## Tests
 
-Both scoped writers can be shared between tasks within the callback. Put
-concurrent work in a named function accepting `s2.ScopedProducer` or
-`s2.ScopedAppendSession` and call it from the callback. Blood 0.0.19
-restricts nested `fork` and `all` blocks inside inline callbacks.
-
-Use `flush()` to send a producer's partial batch and wait for all work
-accepted so far. Call `close()` to stop acceptance and drain writes, or
-`abort()` to interrupt them. You can still inspect settled tickets. Leaving
-the scope drains accepted writes even when the callback fails. The callback
-error takes precedence over a drain error.
-
-Canceling a nested task scope interrupts its pending waits with
-`AbortedError`. A canceled submission accepts nothing. An accepted ticket
-remains usable from the enclosing scope. If you cancel the wait for
-`close()`, the writer continues draining and you can call `close()` again.
-Canceling the owning scope or closing the client aborts pending work.
-
-For manual control, use `stream.producer()` for records or
-`stream.append_session()` for prepared batches. They make progress during
-`drive()`, `wait()`, `flush()`, `close()`, and submissions waiting for space.
-Inspect `state()` for pending bytes, acknowledgments, and the terminal error.
-
-```blood
-let writer = stream.producer()?
-defer s2.LiveProducer.release(move writer)
-let ticket = writer.submit(s2.records.AppendRecord.new(b"hello".to_vec())?)?
-writer.close()?
-let ack = writer.wait(ticket)?
-```
-
-`flush()` waits for accepted work and leaves the writer open. `close()`
-stops accepting writes and drains the queue. Repeated closes preserve the
-first result. `abort()` ends the request immediately. An in-flight write
-may have reached S2. Always release the handle, even after close or abort.
-Releasing alone discards pending work.
-
-Start at a sequence number with `Query.from_seq_num(n)`, a timestamp in
-milliseconds with `Query.from_timestamp(ms)`, or the current tail with
-`Query.from_tail()`. Use `Query.from_tail(10)` to include the last ten records.
-
-`next_record()` and `next_batch()` block for data and share a cursor. Pass
-`.UntilCaughtUp` to stop at the observed tail. You can then follow new writes
-on the same session. Errors propagate through `?`.
-
-```blood
-let reader = stream.read_session(s2.read_session.Query.from_seq_num(0))?
-defer s2.LiveReadSession.release(move reader)
-while reader.next_record(.UntilCaughtUp)? is .Some(record) {
-    std.sys.Stdio.write_out("Read sequence number ${record.position.seq_num}\n") catch {
-        _ => fail s2.errors.validation("example", "could not write output"),
-    }
-}
-let next = reader.next_record()?
-```
-
-To observe heartbeats while waiting for writes, use `next_event()` or
-`next_batch_event()` on the same reader. A heartbeat carries the tail position
-and leaves your count and byte limits unchanged. Switching views keeps every
-unread record. Inspect `reader.state()` for the next sequence number, last
-observed tail, and whether the reader is open or caught up.
-
-```blood
-if reader.next_event()? is .Some(event) {
-    match event {
-        .Record(record) => std.sys.Stdio.eprintln("Record ${record.position.seq_num}"),
-        .Heartbeat(tail) => std.sys.Stdio.eprintln("Tail ${tail.seq_num}"),
-    }
-}
-```
-
-On an open reader, `reader.close()` discards buffered records and ends the
-request. Further normal reads fail with `SessionClosedError`. Use
-`reader.abort()` to signal `AbortedError` instead. Closing is always safe
-to repeat. If the reader already failed or was aborted, only iteration
-reports that original error. When already caught up, `.UntilCaughtUp` still
-returns `.None` immediately, even after shutdown. Keep the deferred `release`.
-
-For a worker that alternates reads with other work, use `poll_event()` or
-`poll_batch_event()`. Each call consumes a buffered event or takes one
-transport step. `.Pending` leaves the next event available to any read view.
-
-```blood
-match reader.poll_batch_event(5)? {
-    .Pending => (),
-    .Ready(.Heartbeat(tail)) => std.sys.Stdio.eprintln("Tail ${tail.seq_num}"),
-    .Ready(.Batch(batch)) => std.sys.Stdio.eprintln("Read ${batch.records.len()} records"),
-    .Done => std.sys.Stdio.eprintln("Read complete"),
-}
-```
-
-The argument is a socket polling interval in milliseconds. Connecting and
-writing can take longer, so keep network work off the UI thread. On a scoped
-producer, `writer.try_wait(ticket)?` returns the settled acknowledgment or
-`.None` while the worker is still sending. On a manual producer or append session, call
-`drive()` to make progress between checks.
-
-### Cancel a wait
-
-Pass a borrowed `std.tasks.CancelSource` to interrupt one pending wait.
-For example, a worker can read until a window closes while another task
-calls `stop.cancel()`. The same reader can continue with a fresh signal or
-no signal.
-
-```blood
-let stop = std.tasks.CancelSource.new()
-defer std.tasks.CancelSource.close(move stop)
-scope {
-    let timer = fork {
-        std.sys.Clock.sleep(std.time.millis(100))
-        stop.cancel()
-    }
-    defer std.tasks.Task.join_ok(move timer)
-    let result = try reader.next_record(.Follow, .Some(stop))
-    if result is .Err(error) && !(error is .AbortedError { .. }) { fail error.clone() }
-    if result is .Ok(.Some(record)) { std.sys.Stdio.eprintln("Read ${record.position.seq_num}") }
-}
-```
-
-The signal is an optional last argument on all live read methods that
-retrieve records or events, and on `submit`, `wait`, `flush` and `close`
-for manual and scoped writers. Canceling the wait for a flush or close
-leaves the flush or close in progress. A settled ticket still returns its
-original result. Canceling the signal never aborts the session.
-
-Manual sessions observe signals between transport steps. A connect or
-write can take longer than a read poll. Canceling the entire Blood task
-during manual socket I/O can interrupt the underlying HTTP/2 connection.
-Use a separate signal to keep that connection alive. A unary call observes
-task cancellation before sending, between body reads and during backoff.
-A canceled append may already have taken effect.
-
-For lower-level control use `drive()` and the underlying state machine.
-Finish a manual pull and collect its item before switching views. See the
-[streaming example](examples/streaming.blood) for a runnable program.
-
-## Tests and conformance
-
-The conformance tests use the pinned
-[s2-specs](https://github.com/s2-streamstore/s2-specs) submodule. From the SDK
-checkout, run:
+Tests use the pinned [`s2-specs`](https://github.com/s2-streamstore/s2-specs) submodule for shared conformance vectors, along with protobuf, mock HTTP, and loopback HTTP/2 tests:
 
 ```sh
 git submodule update --init
@@ -354,79 +234,27 @@ blood check
 blood lint
 ```
 
-`blood lint` checks the SDK and examples. The lint config disables
-`unwired_export` because the examples only call part of the public SDK API.
-
-To test against a different spec checkout, set `S2_SPECS_DIR` to its root:
+To test against another `s2-specs` checkout, set `S2_SPECS_DIR`:
 
 ```sh
 S2_SPECS_DIR=/path/to/s2-specs BLOOD_NO_VERDICT_CACHE=1 blood test
 ```
 
-The shared vectors cover endpoints, names, keys, numbers, dates, records, errors,
-retry-after, `s2s` framing, acknowledgments, batching, and append/read session
-state. Additional tests exercise protobuf round trips, unary requests with an
-HTTP stub, and append/read sessions over loopback HTTP/2.
+Run `python3 tools/conformance.py` (or `--json`) for an uncached conformance report showing vector counts, skips, and known gaps.
 
-Run `python3 tools/conformance.py` for an uncached audit, or add `--json` for
-machine-readable output. It prints the pinned and tested spec commits, counts
-distinct cases, verifies both batcher modes, and identifies each type-system
-skip. Set `S2_SPECS_DIR` to compare a draft checkout. The report says whether
-the optional Lite integration ran.
+## Limitations
 
-The command fails on broken tests, missing suites, inconsistent totals,
-or unexplained skips. A successful audit still lists known implementation
-gaps and rule IDs without tagged evidence. Tags indicate tests to inspect,
-and do not establish full conformance.
+- Blood 0.0.19 is pre-alpha and its TLS and cryptography are unaudited. Do not use it in production.
+- Single-request calls share the HTTP client's connection pool; streaming opens a new HTTP/2 connection per attempt.
+- Use an HTTP provider that returns headers before reading the body (such as `http.Client.Live` or `http.Client.Reactor`) and does not follow redirects. Buffering providers like `http.ClientFetch` can drop the HTTP status if a body read times out.
+- `client.close()` rejects new operations, but doesn't immediately cancel in-flight requests or undriven manual sessions.
+- `with_producer()` and `with_append_session()` need an available worker thread in `PoolTasks`, and a stalled connection attempt can delay scope exit.
 
-## Run the examples against S2 Lite
+## Feedback and contributing
 
-Start Lite and set the [standard S2 environment variables](#quick-start-with-s2-lite).
-From the SDK checkout, run:
+Open a [GitHub issue](https://github.com/s2-streamstore/s2-sdk-blood/issues), join [Discord](https://discord.gg/vTCs7kMkAf), or email [hi@s2.dev](mailto:hi@s2.dev).
 
-```sh
-blood pkg fetch
-blood run examples.quickstart.main
-blood run examples.streaming.main
-BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
-```
-
-The [unary example](examples/quickstart.blood) appends a record and reads it
-back by sequence number. The [streaming example](examples/streaming.blood)
-flushes a producer, checks the acknowledgments, and reads both records through
-an HTTP/2 session until it catches up. Each example creates and deletes a
-temporary basin and stream. Both use `S2Client.from_env()`.
-
-The live test creates and deletes a temporary basin and stream. It covers
-management, unary appends and reads, and HTTP/2 append, producer, and read
-sessions. It runs when `S2_ACCOUNT_ENDPOINT` is set and `S2_ACCESS_TOKEN` is
-`ignored`, the placeholder Lite prints at startup.
-
-## Known limitations
-
-- Blood 0.0.19 is pre-alpha; its TLS and cryptography are unaudited. Do not use
-  this transport in production.
-- `with_producer` and `with_append_session` each start a parked task on
-  scope entry. The first request
-  opens when a batch is ready. A blocked connection attempt can delay scope exit.
-  If the task pool runs the fork inline at startup, the scope fails before
-  calling your code. A queued worker that first runs during scope exit drains
-  accepted records on the joining thread.
-- The HTTP provider owns the unary connection pool. Streaming opens an
-  HTTP/2 connection per attempt.
-- Use a provider that returns response headers before reading the body,
-  such as `http.Client.Live` or `http.Client.Reactor`. A buffering provider
-  like `http.ClientFetch` can lose the HTTP status on a body timeout.
-- `client.close()` sets a shared shutdown flag. It rejects new operations but
-  does not immediately interrupt blocked unary I/O or settle undriven sessions.
-- Use a unary HTTP layer that does not follow redirects, such as the one in the
-  example. The SDK cannot override redirect handling inside a supplied layer.
-
-## Feedback and contributions
-
-[Report a bug or request a feature](https://github.com/s2-streamstore/s2-sdk-blood/issues),
-join [Discord](https://discord.gg/vTCs7kMkAf), or email [hi@s2.dev](mailto:hi@s2.dev).
-See [Contributing](CONTRIBUTING.md) for development and release instructions.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and release instructions.
 
 ## License
 

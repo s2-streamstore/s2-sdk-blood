@@ -43,7 +43,7 @@ pub struct BasinListing {
     priv include_deleted: bool,
 }
 
-/// Fetch pages as needed. Resources being deleted are hidden by default. A page error ends iteration.
+/// Lazily page through basins. Resources pending deletion are skipped unless include_deleted is true.
 pub fn S2Client.list_all_basins(client: S2Client, options: s2.types.ListOptions = s2.types.ListOptions {}, include_deleted: bool = false)
     -> BasinListing from { client }
 {
@@ -69,7 +69,7 @@ pub struct StreamListing {
     priv include_deleted: bool,
 }
 
-/// Fetch pages as needed. Resources being deleted are hidden by default. A page error ends iteration.
+/// Lazily page through streams. Resources pending deletion are skipped unless include_deleted is true.
 pub fn S2Basin.list_all_streams(basin: S2Basin, options: s2.types.ListOptions = s2.types.ListOptions {}, include_deleted: bool = false)
     -> StreamListing from { basin }
 {
@@ -94,7 +94,7 @@ pub struct AccessTokenListing {
     priv pages: Pages<s2.types.AccessTokenInfo>,
 }
 
-/// Fetch pages as needed. A page error ends iteration.
+/// Lazily page through access tokens.
 pub fn S2Client.list_all_access_tokens(client: S2Client, options: s2.types.ListOptions = s2.types.ListOptions {})
     -> AccessTokenListing from { client }
 {
@@ -116,7 +116,7 @@ pub struct NetworkPolicyListing {
     priv pages: Pages<s2.types.NetworkPolicyInfo>,
 }
 
-/// Fetch pages as needed. A page error ends iteration.
+/// Lazily page through network policies.
 pub fn S2Client.list_all_network_policies(client: S2Client, options: s2.types.ListOptions = s2.types.ListOptions {})
     -> NetworkPolicyListing from { client }
 {
