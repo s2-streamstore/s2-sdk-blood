@@ -19,9 +19,9 @@ RULE = re.compile(r"\b[A-Z]\d+[a-z]?\b")
 GAPS = {
     "A3": "Manual sessions require caller-driven I/O; scoped writers start a background worker on scope entry.",
     "C11": "Manual writers require exclusive access; scoped writers can be shared across tasks.",
-    "C12": "Closing releases parked sockets. Active I/O may finish first. Manual sessions observe abort on use.",
+    "C12": "Closing a client releases idle sockets, though active I/O may finish first and manual sessions observe abort on their next call.",
     "C13": "Streaming opens one HTTP/2 connection per attempt instead of pooling connections on the client.",
-    "T8": "Canceling the entire task can interrupt manual HTTP/2 I/O. Use CancelSource to cancel one wait.",
+    "T8": "Canceling the whole task can interrupt manual HTTP/2 I/O; pass a CancelSource to cancel a single wait.",
 }
 EXCLUDED = {
     "A6b": "Append sessions only use s2s.",

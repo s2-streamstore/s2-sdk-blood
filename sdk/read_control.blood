@@ -4,7 +4,7 @@ priv const READING: u8 = 0
 priv const READ_CLOSED: u8 = 1
 priv const READ_ABORTED: u8 = 2
 
-/// Stop one reader from another task. Releasing the control leaves the reader open.
+/// Handle for closing or aborting a read session from another task. Releasing it leaves the reader open.
 pub struct ReadControl {
     priv stop: std.sync.Shared<std.sync.Atomic<u8>>,
     priv client: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -35,13 +35,13 @@ priv fn signal_reader(stop: std.sync.Shared<std.sync.Atomic<u8>>, reason: u8) {
     let _ = stop.with(|value| value.compare_exchange(READING, reason, .AcqRel, .Acquire))
 }
 
-/// Pending and later pulls report SessionClosedError.
+/// Close the reader; pending and later reads fail with SessionClosedError.
 pub fn ReadControl.close(c: ReadControl) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     signal_reader(c.stop, if s2.transport.closed(c.client) { READ_ABORTED } else { READ_CLOSED })
     c.parked.interrupt()
 }
 
-/// Pending and later pulls report AbortedError.
+/// Abort the reader; pending and later reads fail with AbortedError.
 pub fn ReadControl.abort(c: ReadControl) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     signal_reader(c.stop, READ_ABORTED)
     c.parked.interrupt()

@@ -37,7 +37,7 @@ priv fn S2Client.share(c: S2Client) -> S2Client {
     S2Client { config: c.config.clone(), flag: c.flag.share(), sessions: c.sessions.share() }
 }
 
-/// Reject new requests, signal active work and close sockets parked between manual steps.
+/// Reject new requests, signal active sessions, and close idle session sockets.
 pub fn S2Client.close(c: S2Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     s2.transport.shutdown(c.flag)
     c.sessions.close()
