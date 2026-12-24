@@ -19,13 +19,13 @@ priv fn LiveProducer.observe_client(mut live: LiveProducer) {
     if live.wire.client_is_closed() { live.producer.client_closed() }
 }
 
-/// Snapshot acknowledgment and capacity counters, including lingering records, without I/O.
+/// Return acknowledgment and capacity counters (including lingering records) without I/O.
 pub fn LiveProducer.state(mut live: LiveProducer) -> s2.append_session.State {
     live.observe_client()
     live.producer.state()
 }
 
-/// Wait for capacity and return a ticket. Release each settled result with forget.
+/// Submit a record, waiting for capacity if needed. Call forget() on settled tickets to free them.
 pub fn LiveProducer.submit(mut live: LiveProducer, move record: s2.records.AppendRecord) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -37,7 +37,7 @@ pub fn LiveProducer.submit(mut live: LiveProducer, move record: s2.records.Appen
     ticket
 }
 
-/// Send the partial batch and wait for all records accepted so far. Tickets remain collectible.
+/// Send any buffered batch and wait for all accepted records to be acknowledged.
 pub fn LiveProducer.flush(mut live: LiveProducer)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -51,8 +51,8 @@ pub fn LiveProducer.flush(mut live: LiveProducer)
     }
 }
 
-/// Stop accepting records, send any partial batch, and drain accepted work.
-/// Repeated calls return the original close result. Tickets remain available.
+/// Stop accepting records, send any buffered batch, and wait for accepted work to finish.
+/// Repeated calls return the first result; settled tickets remain readable.
 pub fn LiveProducer.close(mut live: LiveProducer)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -66,7 +66,7 @@ pub fn LiveProducer.close(mut live: LiveProducer)
     }
 }
 
-/// End the request immediately. A record already sent may have been appended.
+/// Abort the session immediately. Records already sent may still be appended.
 pub fn LiveProducer.abort(mut live: LiveProducer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     live.producer.abort()
     live.wire.reset()
@@ -82,7 +82,7 @@ priv fn collect<T>(move outcome: Option<Result<T, s2.errors.S2Error>>) -> Option
     }
 }
 
-/// Inspect a ticket without driving I/O. None means the ticket is still pending.
+/// Check a ticket without doing network I/O. Returns None while pending.
 pub fn LiveProducer.try_wait(mut live: LiveProducer, ticket: u64) -> Option<s2.producer.RecordAck>
     fails { s2.errors.S2Error }
 {
@@ -91,12 +91,12 @@ pub fn LiveProducer.try_wait(mut live: LiveProducer, ticket: u64) -> Option<s2.p
     collect(live.producer.outcome(ticket))?
 }
 
-/// Drop a settled ticket. Pending and unknown tickets are left alone and return false.
+/// Discard a settled ticket to free its result. Returns false if pending or unknown.
 pub fn LiveProducer.forget(mut live: LiveProducer, ticket: u64) -> bool {
     live.producer.take_outcome(ticket).is_some()
 }
 
-/// Drive the producer until the ticket settles. Repeated waits return the same outcome.
+/// Drive the producer until the ticket settles. Repeated calls return the same result.
 pub fn LiveProducer.wait(mut live: LiveProducer, ticket: u64) -> s2.producer.RecordAck
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -112,13 +112,13 @@ priv fn LiveAppendSession.observe_client(mut live: LiveAppendSession) {
     if live.wire.client_is_closed() { live.session.client_closed() }
 }
 
-/// Snapshot acknowledgment and capacity counters without I/O.
+/// Return acknowledgment and capacity counters without I/O.
 pub fn LiveAppendSession.state(mut live: LiveAppendSession) -> s2.append_session.State {
     live.observe_client()
     live.session.state()
 }
 
-/// Wait for capacity to accept a batch. Multiple tickets can be in flight together.
+/// Submit a batch, waiting for capacity if needed. Multiple tickets can be in flight at once.
 pub fn LiveAppendSession.submit(mut live: LiveAppendSession, move batch: s2.records.AppendBatch) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -130,7 +130,7 @@ pub fn LiveAppendSession.submit(mut live: LiveAppendSession, move batch: s2.reco
     ticket
 }
 
-/// Wait for all batches accepted so far. Tickets remain available.
+/// Wait for all accepted batches to be acknowledged. Settled tickets remain readable.
 pub fn LiveAppendSession.flush(mut live: LiveAppendSession)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -144,7 +144,7 @@ pub fn LiveAppendSession.flush(mut live: LiveAppendSession)
     }
 }
 
-/// Stop accepting batches and drain accepted work. Later closes return the same result.
+/// Stop accepting batches and wait for accepted work to finish. Repeated calls return the first result.
 pub fn LiveAppendSession.close(mut live: LiveAppendSession)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -158,13 +158,13 @@ pub fn LiveAppendSession.close(mut live: LiveAppendSession)
     }
 }
 
-/// End the request immediately. A batch already sent may have been appended.
+/// Abort the session immediately. Batches already sent may still be appended.
 pub fn LiveAppendSession.abort(mut live: LiveAppendSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     live.session.abort()
     live.wire.reset()
 }
 
-/// Inspect a ticket without driving I/O. None means the ticket is still pending.
+/// Check a ticket without doing network I/O. Returns None while pending.
 pub fn LiveAppendSession.try_wait(mut live: LiveAppendSession, ticket: u64) -> Option<s2.proto.AppendAck>
     fails { s2.errors.S2Error }
 {
@@ -173,12 +173,12 @@ pub fn LiveAppendSession.try_wait(mut live: LiveAppendSession, ticket: u64) -> O
     collect(live.session.outcome(ticket))?
 }
 
-/// Drop a settled ticket. Pending and unknown tickets are left alone and return false.
+/// Discard a settled ticket to free its result. Returns false if pending or unknown.
 pub fn LiveAppendSession.forget(mut live: LiveAppendSession, ticket: u64) -> bool {
     live.session.take_outcome(ticket).is_some()
 }
 
-/// Drive the append session until the ticket settles. Repeated waits return the same outcome.
+/// Drive the append session until the ticket settles. Repeated calls return the same result.
 pub fn LiveAppendSession.wait(mut live: LiveAppendSession, ticket: u64) -> s2.proto.AppendAck
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -204,20 +204,19 @@ pub enum ReadEvent { Record(s2.records.SequencedRecord), Heartbeat(StreamPositio
 /// A non-empty batch or a heartbeat reporting the current tail.
 pub enum ReadBatchEvent { Batch(s2.proto.ReadBatch), Heartbeat(StreamPosition) }
 
-/// One step of a live event read. Pending leaves the session open and does
-/// not reserve the next record. Done means the session ended cleanly.
+/// Result of a non-blocking read poll. Pending leaves the next event unread;
+/// Done means the session ended cleanly.
 pub enum ReadPoll<T> { Pending, Ready(T), Done }
 
-/// Inspect the cursor and last observed tail without pulling from the network.
+/// Return the read cursor and last seen tail without network I/O.
 pub fn LiveReadSession.state(live: LiveReadSession) -> s2.read_session.State {
     let state = live.session.state()
     if live.wire.client_is_closed() { state.is_open = false }
     state
 }
 
-/// Close an open reader and discard unread records. Normal pulls then fail with SessionClosedError.
-/// Closing again succeeds. Only iteration reports an earlier failure or abort.
-/// UntilCaughtUp always ends immediately at an already observed tail.
+/// Close the reader and discard unread records. Later reads fail with SessionClosedError,
+/// except UntilCaughtUp at an already observed tail, which returns None. Safe to call more than once.
 pub fn LiveReadSession.close(mut live: LiveReadSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if live.wire.client_is_closed() { live.session.client_closed() }
     live.session.close()
@@ -225,8 +224,8 @@ pub fn LiveReadSession.close(mut live: LiveReadSession) needs { std.sys.Net, std
     live.wire.reset()
 }
 
-/// Abort an open read. Normal pulls then report the same AbortedError.
-/// UntilCaughtUp always ends immediately at an already observed tail.
+/// Abort the reader. Later reads fail with AbortedError, except UntilCaughtUp
+/// at an already observed tail, which returns None.
 pub fn LiveReadSession.abort(mut live: LiveReadSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     live.session.abort()
     live.reading = false
@@ -277,7 +276,7 @@ priv fn LiveReadSession.poll_item(mut live: LiveReadSession, pull: s2.read_sessi
     move item
 }
 
-/// Block for a record or clean end. With UntilCaughtUp, None at the tail leaves the session open.
+/// Wait for the next record, or return None when the session ends (or catches up in UntilCaughtUp mode).
 pub fn LiveReadSession.next_record(mut live: LiveReadSession, mode: ReadMode = .Follow) -> Option<s2.records.SequencedRecord>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -287,7 +286,7 @@ pub fn LiveReadSession.next_record(mut live: LiveReadSession, mode: ReadMode = .
     .None
 }
 
-/// Return the unread part of the next batch, sharing the same cursor as next_record.
+/// Wait for the next batch of unread records. Shares the same cursor as next_record.
 pub fn LiveReadSession.next_batch(mut live: LiveReadSession, mode: ReadMode = .Follow) -> Option<s2.proto.ReadBatch>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -297,7 +296,7 @@ pub fn LiveReadSession.next_batch(mut live: LiveReadSession, mode: ReadMode = .F
     .None
 }
 
-/// Like next_record, also returning each heartbeat. A record carrying a tail emits only the record.
+/// Wait for the next record or tail heartbeat. Shares the same cursor as next_record.
 pub fn LiveReadSession.next_event(mut live: LiveReadSession) -> Option<ReadEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -313,7 +312,7 @@ priv fn event(move item: s2.read_session.Item) -> Option<ReadEvent> {
     }
 }
 
-/// Like next_batch, also returning each heartbeat. All read methods share the same cursor.
+/// Wait for the next batch or tail heartbeat. Shares the same cursor as next_batch.
 pub fn LiveReadSession.next_batch_event(mut live: LiveReadSession) -> Option<ReadBatchEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -331,8 +330,8 @@ priv fn batch_event(move item: s2.read_session.Item) -> Option<ReadBatchEvent> {
     }
 }
 
-/// Return a buffered event or drive one transport step. The budget is the
-/// socket poll interval, not a deadline for DNS, connecting, or writing.
+/// Return a buffered event or run one transport step. budget_ms sets the socket poll timeout,
+/// not a deadline for DNS, connecting, or writing.
 pub fn LiveReadSession.poll_event(mut live: LiveReadSession, budget_ms: u64 = 5) -> ReadPoll<ReadEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
@@ -345,7 +344,7 @@ pub fn LiveReadSession.poll_event(mut live: LiveReadSession, budget_ms: u64 = 5)
     }
 }
 
-/// Like poll_event, yielding all remaining records in a batch together.
+/// Like poll_event, returning all remaining records in a batch together.
 pub fn LiveReadSession.poll_batch_event(mut live: LiveReadSession, budget_ms: u64 = 5) -> ReadPoll<ReadBatchEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }

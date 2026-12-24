@@ -217,8 +217,8 @@ priv fn ensure_output<T: std.Json>(response: http.ClientResponse, ctx: s2.errors
     s2.types.EnsureOutput<T> { info: s2.transport.json<T>(response, ctx)?, result }
 }
 
-/// Create a basin or replace its configuration. Omitted settings revert to defaults.
-/// Use reconfigure_basin for a partial change.
+/// Create a basin or replace its full config (omitted fields reset to defaults).
+/// Use reconfigure_basin for partial updates.
 pub fn S2Client.ensure_basin(c: S2Client, name: str, request: s2.types.EnsureBasinRequest = s2.types.EnsureBasinRequest {})
     -> s2.types.EnsureOutput<s2.types.BasinInfo> needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
 {
@@ -246,8 +246,8 @@ pub fn S2Basin.create_stream(b: S2Basin, request: s2.types.CreateStreamRequest) 
     b.client.call_json<s2.types.StreamInfo>(b.route, .Post, "/streams", b.context("create_stream", false), .Some(std.json.encode(request)), .Repeatable, true)?
 }
 
-/// Create a stream or replace its configuration. Omitted settings revert to defaults.
-/// Use reconfigure_stream for a partial change.
+/// Create a stream or replace its full config (omitted fields reset to defaults).
+/// Use reconfigure_stream for partial updates.
 pub fn S2Basin.ensure_stream(b: S2Basin, name: str, config: s2.types.StreamConfig = s2.types.StreamConfig {})
     -> s2.types.EnsureOutput<s2.types.StreamInfo> needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
 {

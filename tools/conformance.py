@@ -17,14 +17,14 @@ RULE = re.compile(r"\b[A-Z]\d+[a-z]?\b")
 # Tests establish evidence for parts of these rules. Keep known gaps visible
 # even when a rule has vectors or a tagged regression.
 GAPS = {
-    "A3": "Manual sessions need a driver. Both scoped writers park a task at scope entry.",
-    "C11": "Manually driven writers still require exclusive access. Both scoped writers can be shared.",
-    "C12": "Closing a client cannot interrupt every parked session or blocked unary attempt.",
-    "C13": "Streaming opens a connection per attempt, with no client-owned HTTP/2 pool.",
-    "T8": "Wait cancellation is not available across all public blocking calls.",
+    "A3": "Manual sessions require caller-driven I/O; scoped writers start a background worker on scope entry.",
+    "C11": "Manual writers require exclusive access; scoped writers can be shared across tasks.",
+    "C12": "Closing a client does not interrupt every parked session or blocked unary request.",
+    "C13": "Streaming opens one HTTP/2 connection per attempt instead of pooling connections on the client.",
+    "T8": "Cancellation is not supported on every blocking public method.",
 }
 EXCLUDED = {
-    "A6b": "Only s2s is used for append sessions.",
+    "A6b": "Append sessions only use s2s.",
     "T11": "The optional retry callback is not exposed.",
 }
 
@@ -179,15 +179,15 @@ def display(data):
             **data["distinct"]
         )
     )
-    print("\nKnown gaps (including partially tested rules)")
+    print("\nKnown gaps")
     for rule, reason in data["known_gaps"].items():
         print(rule, reason)
-    print("\nNo tagged evidence, including grouping headings")
+    print("\nUntagged rules (includes section headings)")
     print(" ".join(data["untagged"]) or "None")
     print("\nNot applicable")
     for rule, reason in data["excluded"].items():
         print(rule, reason)
-    print("\nSkipped cases (one-based)")
+    print("\nSkipped cases")
     for skip in data["skips"]:
         print("{file} #{index} {rule} {case} — {reason}".format(**skip))
 
