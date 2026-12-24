@@ -9,6 +9,7 @@
 
 ### Added
 
+- Optional `std.tasks.CancelSource` on read and writer waits to interrupt a wait while keeping the session open.
 - Scoped background writers: `stream.with_producer()` for automatic record batching and `stream.with_append_session()` for prepared batches. Both drain accepted writes on scope exit, support `flush()`, `close()`, `abort()`, and `try_wait()`, and allow concurrent tasks (canceling a child task's wait does not abort the shared writer).
 - Manual lifecycle controls on `LiveProducer` and `LiveAppendSession`: `flush()`, `close()`, `abort()`, `state()`, and `try_wait()`.
 - Streaming read helpers: `Query.from_timestamp()` and `Query.from_tail()`, heartbeat support via `next_event()` and `next_batch_event()`, non-blocking polling via `poll_event()` and `poll_batch_event()`, plus `state()`, `close()`, and `abort()`. All read views share one cursor.
@@ -18,6 +19,7 @@
 
 ### Fixed
 
+- Stop unary retries when the task is canceled during backoff.
 - Report the current retry count on decoding, validation, and session errors, and reset it after successful acknowledgments, read batches, or heartbeats on the same connection.
 - Keep the HTTP error status when unary or streaming error bodies time out or are truncated, and discard incomplete error bodies instead of parsing partial JSON.
 - Check buffered HTTP/2 frames on resumed reads before reporting a heartbeat timeout, and preserve the original deadline after canceling a poll.

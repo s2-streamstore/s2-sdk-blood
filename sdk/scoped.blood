@@ -1,5 +1,20 @@
 namespace s2
 
+// The mutex callback cannot capture a view of the caller's optional signal.
+// Keep a shared handle just for this submission. None needs no allocation.
+priv fn hold_signal(cancel: Option<view std.tasks.CancelSource>) -> Option<std.tasks.CancelSource> {
+    if cancel is .Some(source) { return .Some(source.share()) }
+    .None
+}
+
+priv fn release_signal(move held: Option<std.tasks.CancelSource>) {
+    if move held is .Some(source) { std.tasks.CancelSource.close(move source) }
+}
+
+priv fn submit_cancelled(held: Option<std.tasks.CancelSource>) -> bool {
+    std.tasks.scope_cancelled() || (held is .Some(source) && source.is_cancelled())
+}
+
 /// Producer handle available inside a with_producer callback.
 pub struct ScopedProducer {
     priv inner: std.sync.Mutex<s2.producer.Producer>,
@@ -75,21 +90,25 @@ pub fn ScopedProducer.state(writer: ScopedProducer) -> s2.append_session.State {
 }
 
 /// Submit a record, waiting for capacity if needed.
-pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.AppendRecord) -> u64
+pub fn ScopedProducer.submit(writer: ScopedProducer, move record: s2.records.AppendRecord, cancel: Option<view std.tasks.CancelSource> = .None) -> u64
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
+    let held = hold_signal(cancel)
+    defer release_signal(move held)
     let (ticket, status) = writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
-        check_wait(writer.context, "submit")?
-        let id = p.submit(move record, s2.transport.now_seconds(), true)
-        (id, p.take_submission(id))
+        if submit_cancelled(held) { (0u64, s2.append_session.Submission.Canceled) }
+        else {
+            let id = p.submit(move record, s2.transport.now_seconds(), true)
+            (id, p.take_submission(id))
+        }
     }
     if status is .Accepted && !writer.ready.is_set() { writer.ready.notify_all() }
     while status is .Waiting {
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
         status = writer.inner.with { mut p =>
             if writer.stopping() { p.abort() }
-            else if std.tasks.scope_cancelled() { let _ = p.cancel_submit(ticket, s2.transport.now_seconds()) }
+            else if submit_cancelled(held) { let _ = p.cancel_submit(ticket, s2.transport.now_seconds()) }
             else { p.resume_submit(ticket, s2.transport.now_seconds()) }
             p.take_submission(ticket)
         }
@@ -119,18 +138,18 @@ pub fn ScopedProducer.forget(writer: ScopedProducer, ticket: u64) -> bool {
 }
 
 /// Wait for a ticket in any order. Repeated calls return the same result.
-pub fn ScopedProducer.wait(writer: ScopedProducer, ticket: u64) -> s2.producer.RecordAck
+pub fn ScopedProducer.wait(writer: ScopedProducer, ticket: u64, cancel: Option<view std.tasks.CancelSource> = .None) -> s2.producer.RecordAck
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
     loop {
         if writer.try_wait(ticket)? is .Some(ack) { return move ack }
-        check_wait(writer.context, "wait")?
+        check_wait(writer.context, "wait", cancel)?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
 
 /// Send any buffered batch and wait for all accepted records to be acknowledged.
-pub fn ScopedProducer.flush(writer: ScopedProducer)
+pub fn ScopedProducer.flush(writer: ScopedProducer, cancel: Option<view std.tasks.CancelSource> = .None)
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
     let cut = writer.inner.with { mut p =>
@@ -146,7 +165,7 @@ pub fn ScopedProducer.flush(writer: ScopedProducer)
             if outcome is .Err(error) { fail error }
             return
         }
-        check_wait(writer.context, "flush")?
+        check_wait(writer.context, "flush", cancel)?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
@@ -159,13 +178,13 @@ pub fn ScopedProducer.abort(writer: ScopedProducer) {
 }
 
 /// Stop accepting writes and wait for outstanding acknowledgments.
-pub fn ScopedProducer.close(writer: ScopedProducer) needs { std.sys.Clock } fails { s2.errors.S2Error } {
+pub fn ScopedProducer.close(writer: ScopedProducer, cancel: Option<view std.tasks.CancelSource> = .None) needs { std.sys.Clock } fails { s2.errors.S2Error } {
     writer.finish()
     loop {
         let state = writer.state()
         if state.failure is .Some(error) { fail error }
         if state.status is .Closed { return }
-        check_wait(writer.context, "close")?
+        check_wait(writer.context, "close", cancel)?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
@@ -285,21 +304,25 @@ pub fn ScopedAppendSession.state(writer: ScopedAppendSession) -> s2.append_sessi
 }
 
 /// Submit a batch, waiting for capacity if needed.
-pub fn ScopedAppendSession.submit(writer: ScopedAppendSession, move batch: s2.records.AppendBatch) -> u64
+pub fn ScopedAppendSession.submit(writer: ScopedAppendSession, move batch: s2.records.AppendBatch, cancel: Option<view std.tasks.CancelSource> = .None) -> u64
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
+    let held = hold_signal(cancel)
+    defer release_signal(move held)
     let (ticket, status) = writer.inner.with { mut p =>
         if writer.stopping() { p.abort() }
-        check_wait(writer.context, "submit")?
-        let id = p.submit(move batch, s2.transport.now_seconds(), true)
-        (id, p.take_submission(id))
+        if submit_cancelled(held) { (0u64, s2.append_session.Submission.Canceled) }
+        else {
+            let id = p.submit(move batch, s2.transport.now_seconds(), true)
+            (id, p.take_submission(id))
+        }
     }
     if status is .Accepted && !writer.ready.is_set() { writer.ready.notify_all() }
     while status is .Waiting {
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
         status = writer.inner.with { mut p =>
             if writer.stopping() { p.abort() }
-            else if std.tasks.scope_cancelled() { let _ = p.cancel_submit(ticket, s2.transport.now_seconds()) }
+            else if submit_cancelled(held) { let _ = p.cancel_submit(ticket, s2.transport.now_seconds()) }
             else { p.resume_submit(ticket, s2.transport.now_seconds()) }
             p.take_submission(ticket)
         }
@@ -329,18 +352,18 @@ pub fn ScopedAppendSession.forget(writer: ScopedAppendSession, ticket: u64) -> b
 }
 
 /// Wait for a ticket in any order. Repeated calls return the same result.
-pub fn ScopedAppendSession.wait(writer: ScopedAppendSession, ticket: u64) -> s2.proto.AppendAck
+pub fn ScopedAppendSession.wait(writer: ScopedAppendSession, ticket: u64, cancel: Option<view std.tasks.CancelSource> = .None) -> s2.proto.AppendAck
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
     loop {
         if writer.try_wait(ticket)? is .Some(ack) { return move ack }
-        check_wait(writer.context, "wait")?
+        check_wait(writer.context, "wait", cancel)?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
 
 /// Wait for all accepted batches to be acknowledged.
-pub fn ScopedAppendSession.flush(writer: ScopedAppendSession)
+pub fn ScopedAppendSession.flush(writer: ScopedAppendSession, cancel: Option<view std.tasks.CancelSource> = .None)
     needs { std.sys.Clock } fails { s2.errors.S2Error }
 {
     let cut = writer.inner.with { mut p =>
@@ -356,7 +379,7 @@ pub fn ScopedAppendSession.flush(writer: ScopedAppendSession)
             if outcome is .Err(error) { fail error }
             return
         }
-        check_wait(writer.context, "flush")?
+        check_wait(writer.context, "flush", cancel)?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }
@@ -369,13 +392,13 @@ pub fn ScopedAppendSession.abort(writer: ScopedAppendSession) {
 }
 
 /// Stop accepting writes and wait for outstanding acknowledgments.
-pub fn ScopedAppendSession.close(writer: ScopedAppendSession) needs { std.sys.Clock } fails { s2.errors.S2Error } {
+pub fn ScopedAppendSession.close(writer: ScopedAppendSession, cancel: Option<view std.tasks.CancelSource> = .None) needs { std.sys.Clock } fails { s2.errors.S2Error } {
     writer.finish()
     loop {
         let state = writer.state()
         if state.failure is .Some(error) { fail error }
         if state.status is .Closed { return }
-        check_wait(writer.context, "close")?
+        check_wait(writer.context, "close", cancel)?
         std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
 }

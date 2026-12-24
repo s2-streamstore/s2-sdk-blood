@@ -136,6 +136,10 @@ priv fn encode_request(mut req: http.ClientRequest, compression: s2.retry.Compre
     req.body = .Bytes(bytes)
 }
 
+priv fn interrupted(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    closed(flag) || std.tasks.scope_cancelled()
+}
+
 // Keep the accepted response head until EOF. Client.execute can surface a
 // later body read error as a request failure without the original status.
 priv fn execute_once(req: http.ClientRequest, flag: std.sync.Shared<std.sync.Atomic<bool>>) -> http.ClientResponse
@@ -146,7 +150,7 @@ priv fn execute_once(req: http.ClientRequest, flag: std.sync.Shared<std.sync.Ato
     let bytes: Vec<u8> = []
     errdefer std.crypto.Wipe.wipe_in_place(mut bytes)
     loop {
-        if closed(flag) { fail .Request { method: req.method, url: req.url.clone(), kind: .Cancelled } }
+        if interrupted(flag) { fail .Request { method: req.method, url: req.url.clone(), kind: .Cancelled } }
         let remaining = req.max_response_bytes - bytes.len()
         let ask = std.num.min(http.CLIENT_READ_CHUNK_BYTES, std.u64.saturating_add(remaining, 1))
         let chunk = http.Client.read_body(mut body, ask) catch {
@@ -188,11 +192,12 @@ pub fn execute_with_context(config: s2.endpoints.ClientConfig, flag: std.sync.Sh
     let ctx = context.clone()
     let uncertain = false
     loop {
+        if interrupted(flag) { fail s2.errors.S2Error.AbortedError { context: ctx.clone() } }
         let req = base_req.clone()
         let n = ctx.attempts
         req.headers.set("s2-attempt", "$n") catch { _ => fail protocol(ctx, "invalid attempt header") }
         let outcome = try execute_once(req, flag)
-        if closed(flag) {
+        if interrupted(flag) {
             fail s2.errors.S2Error.AbortedError { context: ctx.clone() }
         }
         let after: Option<u64> = .None
@@ -224,12 +229,12 @@ pub fn execute_with_context(config: s2.endpoints.ClientConfig, flag: std.sync.Sh
         let jitter = if random is .Some(bytes) && !bytes.is_empty() { bytes[0].to_f64() / 255.0 } else { 0.0 }
         let pause = milliseconds(settings.retry.delay_seconds(n - 1, jitter, after))
         let remaining = pause
-        while remaining != 0 && !closed(flag) {
+        while remaining != 0 && !interrupted(flag) {
             let step = std.num.min(remaining, 50)
             std.sys.Clock.sleep(std.time.nanos(step * 1_000_000))
             remaining -= step
         }
-        if closed(flag) { fail s2.errors.S2Error.AbortedError { context: ctx.clone() } }
+        if interrupted(flag) { fail s2.errors.S2Error.AbortedError { context: ctx.clone() } }
         if ctx.attempts < std.u64.MAX { ctx.attempts += 1 }
     }
 }

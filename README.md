@@ -169,6 +169,12 @@ All read methods share one cursor, so you can switch between them freely:
 
 See [`examples/streaming.blood`](examples/streaming.blood) for a complete runnable example.
 
+### Canceling a wait
+
+Pass a `std.tasks.CancelSource` as the last argument to a read or writer wait, for example `reader.next_record(.Follow, .Some(stop))` or `writer.wait(ticket, .Some(stop))`. Calling `stop.cancel()` interrupts the wait with `AbortedError`. You can resume reading, wait for the same ticket, or call `close()` again to finish draining.
+
+Manual sessions check the signal between transport steps. Canceling the entire task during socket I/O can break the connection.
+
 ### Management
 
 List resources lazily with `list_all_streams()`, `list_all_basins()`, `list_all_access_tokens()`, and `list_all_network_policies()`:

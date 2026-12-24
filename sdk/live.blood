@@ -7,8 +7,13 @@ priv fn cancelled_wait(context: s2.errors.Context, operation: str) -> s2.errors.
     .AbortedError { context: move ctx }
 }
 
-priv fn check_wait(context: s2.errors.Context, operation: str) fails { s2.errors.S2Error } {
-    if std.tasks.scope_cancelled() { fail cancelled_wait(context, operation) }
+priv fn wait_cancelled(cancel: Option<view std.tasks.CancelSource>) -> bool {
+    if std.tasks.scope_cancelled() { return true }
+    cancel is .Some(source) && source.is_cancelled()
+}
+
+priv fn check_wait(context: s2.errors.Context, operation: str, cancel: Option<view std.tasks.CancelSource>) fails { s2.errors.S2Error } {
+    if wait_cancelled(cancel) { fail cancelled_wait(context, operation) }
 }
 
 priv fn settled(result: Result<(), s2.errors.S2Error>) fails { s2.errors.S2Error } {
@@ -26,19 +31,28 @@ pub fn LiveProducer.state(mut live: LiveProducer) -> s2.append_session.State {
 }
 
 /// Submit a record, waiting for capacity if needed. Call forget() on settled tickets to free them.
-pub fn LiveProducer.submit(mut live: LiveProducer, move record: s2.records.AppendRecord) -> u64
+pub fn LiveProducer.submit(mut live: LiveProducer, move record: s2.records.AppendRecord, cancel: Option<view std.tasks.CancelSource> = .None) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
     if live.wire.client_is_closed() { live.drive()? }
-    let ticket = live.producer.submit(move record, s2.transport.now_seconds())
-    while live.producer.submission(ticket) is .Waiting { live.drive()? }
+    check_wait(live.wire.context, "submit", cancel)?
+    let ticket = live.producer.submit(move record, s2.transport.now_seconds(), true)
+    while live.producer.submission(ticket) is .Waiting {
+        if wait_cancelled(cancel) {
+            let _ = live.producer.cancel_submit(ticket, s2.transport.now_seconds())
+            let _ = live.producer.take_submission(ticket)
+            fail cancelled_wait(live.wire.context, "submit")
+        }
+        live.producer.resume_submit(ticket, s2.transport.now_seconds())
+        if live.producer.submission(ticket) is .Waiting { live.drive()? }
+    }
     require_accepted(live.producer.take_submission(ticket))?
     ticket
 }
 
 /// Send any buffered batch and wait for all accepted records to be acknowledged.
-pub fn LiveProducer.flush(mut live: LiveProducer)
+pub fn LiveProducer.flush(mut live: LiveProducer, cancel: Option<view std.tasks.CancelSource> = .None)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
@@ -47,21 +61,23 @@ pub fn LiveProducer.flush(mut live: LiveProducer)
     let cut = live.producer.flush(s2.transport.now_seconds())?
     loop {
         if live.producer.flushed(cut) is .Some(result) { return settled(result)? }
+        check_wait(live.wire.context, "flush", cancel)?
         live.drive()?
     }
 }
 
 /// Stop accepting records, send any buffered batch, and wait for accepted work to finish.
-/// Repeated calls return the first result; settled tickets remain readable.
-pub fn LiveProducer.close(mut live: LiveProducer)
+/// After a canceled wait, call close() again to finish draining. Settled tickets remain readable.
+pub fn LiveProducer.close(mut live: LiveProducer, cancel: Option<view std.tasks.CancelSource> = .None)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    defer live.wire.reset()
+    defer { if live.producer.closed().is_some() { live.wire.reset() } }
     live.observe_client()
     live.producer.close(s2.transport.now_seconds()) catch { error => live.producer.fail_session(error) }
     loop {
         if live.producer.closed() is .Some(result) { return settled(result)? }
+        check_wait(live.wire.context, "close", cancel)?
         live.drive() catch { error => live.producer.fail_session(error) }
     }
 }
@@ -97,13 +113,14 @@ pub fn LiveProducer.forget(mut live: LiveProducer, ticket: u64) -> bool {
 }
 
 /// Drive the producer until the ticket settles. Repeated calls return the same result.
-pub fn LiveProducer.wait(mut live: LiveProducer, ticket: u64) -> s2.producer.RecordAck
+pub fn LiveProducer.wait(mut live: LiveProducer, ticket: u64, cancel: Option<view std.tasks.CancelSource> = .None) -> s2.producer.RecordAck
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
     defer { if live.producer.closed().is_some() || live.wire.client_is_closed() { live.wire.reset() } }
     loop {
         if live.try_wait(ticket)? is .Some(ack) { return move ack }
+        check_wait(live.wire.context, "wait", cancel)?
         live.drive()?
     }
 }
@@ -119,19 +136,28 @@ pub fn LiveAppendSession.state(mut live: LiveAppendSession) -> s2.append_session
 }
 
 /// Submit a batch, waiting for capacity if needed. Multiple tickets can be in flight at once.
-pub fn LiveAppendSession.submit(mut live: LiveAppendSession, move batch: s2.records.AppendBatch) -> u64
+pub fn LiveAppendSession.submit(mut live: LiveAppendSession, move batch: s2.records.AppendBatch, cancel: Option<view std.tasks.CancelSource> = .None) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
     if live.wire.client_is_closed() { live.drive() }
-    let ticket = live.session.submit(move batch, s2.transport.now_seconds())
-    while live.session.submission(ticket) is .Waiting { live.drive() }
+    check_wait(live.wire.context, "submit", cancel)?
+    let ticket = live.session.submit(move batch, s2.transport.now_seconds(), true)
+    while live.session.submission(ticket) is .Waiting {
+        if wait_cancelled(cancel) {
+            let _ = live.session.cancel_submit(ticket, s2.transport.now_seconds())
+            let _ = live.session.take_submission(ticket)
+            fail cancelled_wait(live.wire.context, "submit")
+        }
+        live.session.resume_submit(ticket, s2.transport.now_seconds())
+        if live.session.submission(ticket) is .Waiting { live.drive() }
+    }
     require_accepted(live.session.take_submission(ticket))?
     ticket
 }
 
 /// Wait for all accepted batches to be acknowledged. Settled tickets remain readable.
-pub fn LiveAppendSession.flush(mut live: LiveAppendSession)
+pub fn LiveAppendSession.flush(mut live: LiveAppendSession, cancel: Option<view std.tasks.CancelSource> = .None)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
@@ -140,20 +166,22 @@ pub fn LiveAppendSession.flush(mut live: LiveAppendSession)
     let cut = live.session.flush()
     loop {
         if live.session.flushed(cut) is .Some(result) { return settled(result)? }
+        check_wait(live.wire.context, "flush", cancel)?
         live.drive()
     }
 }
 
-/// Stop accepting batches and wait for accepted work to finish. Repeated calls return the first result.
-pub fn LiveAppendSession.close(mut live: LiveAppendSession)
+/// Stop accepting batches and wait for accepted work to finish. Call again after a canceled wait.
+pub fn LiveAppendSession.close(mut live: LiveAppendSession, cancel: Option<view std.tasks.CancelSource> = .None)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    defer live.wire.reset()
+    defer { if live.session.closed().is_some() { live.wire.reset() } }
     live.observe_client()
     live.session.close()
     loop {
         if live.session.closed() is .Some(result) { return settled(result)? }
+        check_wait(live.wire.context, "close", cancel)?
         live.drive()
     }
 }
@@ -179,13 +207,14 @@ pub fn LiveAppendSession.forget(mut live: LiveAppendSession, ticket: u64) -> boo
 }
 
 /// Drive the append session until the ticket settles. Repeated calls return the same result.
-pub fn LiveAppendSession.wait(mut live: LiveAppendSession, ticket: u64) -> s2.proto.AppendAck
+pub fn LiveAppendSession.wait(mut live: LiveAppendSession, ticket: u64, cancel: Option<view std.tasks.CancelSource> = .None) -> s2.proto.AppendAck
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
     defer { if live.session.closed().is_some() || live.wire.client_is_closed() { live.wire.reset() } }
     loop {
         if live.try_wait(ticket)? is .Some(ack) { return move ack }
+        check_wait(live.wire.context, "wait", cancel)?
         live.drive()
     }
 }
@@ -232,26 +261,32 @@ pub fn LiveReadSession.abort(mut live: LiveReadSession) needs { std.sys.Net, std
     live.wire.reset()
 }
 
-priv fn LiveReadSession.begin(mut live: LiveReadSession, pull: s2.read_session.Pull)
+priv fn LiveReadSession.begin(mut live: LiveReadSession, pull: s2.read_session.Pull, cancel: Option<view std.tasks.CancelSource>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
     if live.wire.client_is_closed() { live.drive() }
+    check_wait(live.wire.context, "next", cancel)?
     if !live.session.start_pull(pull) {
         fail s2.errors.validation("read", "another pull is pending or has an uncollected result")
     }
 }
 
-priv fn LiveReadSession.pull(mut live: LiveReadSession, pull: s2.read_session.Pull) -> s2.read_session.Item
+priv fn LiveReadSession.pull(mut live: LiveReadSession, pull: s2.read_session.Pull, cancel: Option<view std.tasks.CancelSource>) -> s2.read_session.Item
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    live.begin(pull)?
+    live.begin(pull, cancel)?
     loop {
         if live.session.take_item() is .Some(item) {
             if live.session.has_pending_actions() { live.drive(0) }
             if item is .Error(error) { fail error.clone() }
             return move item
+        }
+        if wait_cancelled(cancel) {
+            let _ = live.session.cancel_pull()
+            if live.session.has_pending_actions() { live.drive(0) }
+            fail cancelled_wait(live.wire.context, "next")
         }
         live.drive()
     }
@@ -259,12 +294,12 @@ priv fn LiveReadSession.pull(mut live: LiveReadSession, pull: s2.read_session.Pu
 
 // Keep the connection and partial frame across calls. Withdraw demand on a
 // pending step so the caller can safely switch to any other view or stop.
-priv fn LiveReadSession.poll_item(mut live: LiveReadSession, pull: s2.read_session.Pull, budget_ms: u64)
+priv fn LiveReadSession.poll_item(mut live: LiveReadSession, pull: s2.read_session.Pull, budget_ms: u64, cancel: Option<view std.tasks.CancelSource>)
     -> Option<s2.read_session.Item>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    live.begin(pull)?
+    live.begin(pull, cancel)?
     let item = live.session.take_item()
     if item.is_none() {
         live.drive(budget_ms)
@@ -272,36 +307,37 @@ priv fn LiveReadSession.poll_item(mut live: LiveReadSession, pull: s2.read_sessi
         if item.is_none() { let _ = live.session.cancel_pull() }
     }
     if live.session.has_pending_actions() { live.drive(0) }
+    if item.is_none() { check_wait(live.wire.context, "next", cancel)? }
     if item is .Some(.Error(error)) { fail error.clone() }
     move item
 }
 
 /// Wait for the next record, or return None when the session ends (or catches up in UntilCaughtUp mode).
-pub fn LiveReadSession.next_record(mut live: LiveReadSession, mode: ReadMode = .Follow) -> Option<s2.records.SequencedRecord>
+pub fn LiveReadSession.next_record(mut live: LiveReadSession, mode: ReadMode = .Follow, cancel: Option<view std.tasks.CancelSource> = .None) -> Option<s2.records.SequencedRecord>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    let item = live.pull(.{ catch_up: mode is .UntilCaughtUp })?
+    let item = live.pull(.{ catch_up: mode is .UntilCaughtUp }, cancel)?
     if item is .Record(record) { return .Some(move record) }
     .None
 }
 
 /// Wait for the next batch of unread records. Shares the same cursor as next_record.
-pub fn LiveReadSession.next_batch(mut live: LiveReadSession, mode: ReadMode = .Follow) -> Option<s2.proto.ReadBatch>
+pub fn LiveReadSession.next_batch(mut live: LiveReadSession, mode: ReadMode = .Follow, cancel: Option<view std.tasks.CancelSource> = .None) -> Option<s2.proto.ReadBatch>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    let item = live.pull(.{ view: .Batches, catch_up: mode is .UntilCaughtUp })?
+    let item = live.pull(.{ view: .Batches, catch_up: mode is .UntilCaughtUp }, cancel)?
     if item is .Batch(batch) { return .Some(move batch) }
     .None
 }
 
 /// Wait for the next record or tail heartbeat. Shares the same cursor as next_record.
-pub fn LiveReadSession.next_event(mut live: LiveReadSession) -> Option<ReadEvent>
+pub fn LiveReadSession.next_event(mut live: LiveReadSession, cancel: Option<view std.tasks.CancelSource> = .None) -> Option<ReadEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    event(live.pull(.{ include_heartbeats: true })?)
+    event(live.pull(.{ include_heartbeats: true }, cancel)?)
 }
 
 priv fn event(move item: s2.read_session.Item) -> Option<ReadEvent> {
@@ -313,11 +349,11 @@ priv fn event(move item: s2.read_session.Item) -> Option<ReadEvent> {
 }
 
 /// Wait for the next batch or tail heartbeat. Shares the same cursor as next_batch.
-pub fn LiveReadSession.next_batch_event(mut live: LiveReadSession) -> Option<ReadBatchEvent>
+pub fn LiveReadSession.next_batch_event(mut live: LiveReadSession, cancel: Option<view std.tasks.CancelSource> = .None) -> Option<ReadBatchEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    batch_event(live.pull(.{ view: .Batches, include_heartbeats: true })?)
+    batch_event(live.pull(.{ view: .Batches, include_heartbeats: true }, cancel)?)
 }
 
 priv fn batch_event(move item: s2.read_session.Item) -> Option<ReadBatchEvent> {
@@ -332,11 +368,11 @@ priv fn batch_event(move item: s2.read_session.Item) -> Option<ReadBatchEvent> {
 
 /// Return a buffered event or run one transport step. budget_ms sets the socket poll timeout,
 /// not a deadline for DNS, connecting, or writing.
-pub fn LiveReadSession.poll_event(mut live: LiveReadSession, budget_ms: u64 = 5) -> ReadPoll<ReadEvent>
+pub fn LiveReadSession.poll_event(mut live: LiveReadSession, budget_ms: u64 = 5, cancel: Option<view std.tasks.CancelSource> = .None) -> ReadPoll<ReadEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    let item = live.poll_item(.{ include_heartbeats: true }, budget_ms)?
+    let item = live.poll_item(.{ include_heartbeats: true }, budget_ms, cancel)?
     let .Some(value) = move item else { return .Pending }
     match move event(move value) {
         .Some(v) => .Ready(move v),
@@ -345,11 +381,11 @@ pub fn LiveReadSession.poll_event(mut live: LiveReadSession, budget_ms: u64 = 5)
 }
 
 /// Like poll_event, returning all remaining records in a batch together.
-pub fn LiveReadSession.poll_batch_event(mut live: LiveReadSession, budget_ms: u64 = 5) -> ReadPoll<ReadBatchEvent>
+pub fn LiveReadSession.poll_batch_event(mut live: LiveReadSession, budget_ms: u64 = 5, cancel: Option<view std.tasks.CancelSource> = .None) -> ReadPoll<ReadBatchEvent>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error }
 {
-    let item = live.poll_item(.{ view: .Batches, include_heartbeats: true }, budget_ms)?
+    let item = live.poll_item(.{ view: .Batches, include_heartbeats: true }, budget_ms, cancel)?
     let .Some(value) = move item else { return .Pending }
     match move batch_event(move value) {
         .Some(v) => .Ready(move v),

@@ -305,3 +305,52 @@ test "a typed final rejection keeps both its payload and budget on an uncertain 
         final_attempt_error is .SeqNumMismatchError { server, assignable_seq_num: 91 } &&
         server.status == 412 && server.code.is_none() && server.context.attempts == 2 && server.context.stream == .Some("events")
 }
+
+priv layer CancelOnSleep(sleeping: std.sync.WaitFlag, resume: std.sync.WaitFlag): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {
+        sleeping.notify_all()
+        let _ = resume.wait_timeout(3_000_000_000)
+    }
+}
+
+// spec: r1 T8, E7
+test "canceling a unary call during backoff sends no more requests and leaves the client open" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Live, http.Client.Stub(http.ClientStubConfig {}) } {
+        let client = s2.S2Client.new("test")?
+        defer s2.S2Client.release(move client)
+        http.ClientStubCtrl.on_get("/v1/basins", 503, "")
+        let sleeping = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move sleeping)
+        let resume = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move resume)
+        scope {
+            let token = std.tasks.scope_token()
+            let cancel = fork {
+                if sleeping.wait_timeout(3_000_000_000) { token.cancel() }
+                resume.notify_all()
+            }
+            defer std.tasks.Task.join_ok(move cancel)
+            cancel_backoff(client, sleeping, resume)
+        }
+        provide { std.sys.Clock.Test } {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/v1/basins", 200, r#"{"basins":[],"has_more":false}"#)
+            assert client.list_basins()?.basins.is_empty()
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+priv fn cancel_backoff(client: s2.S2Client, sleeping: std.sync.WaitFlag, resume: std.sync.WaitFlag)
+    needs { http.Client, http.ClientStubCtrl, std.sys.Random } {
+    provide { CancelOnSleep(sleeping, resume) } {
+        let result = try client.list_basins()
+        assert result is .Err(.AbortedError { context }) && context.operation == "list_basins" && context.attempts == 1
+        assert http.ClientStubCtrl.request_count() == 1
+        assert (try client.list_basins()) is .Err(.AbortedError { .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

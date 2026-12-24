@@ -21,7 +21,7 @@ GAPS = {
     "C11": "Manual writers require exclusive access; scoped writers can be shared across tasks.",
     "C12": "Closing a client does not interrupt every parked session or blocked unary request.",
     "C13": "Streaming opens one HTTP/2 connection per attempt instead of pooling connections on the client.",
-    "T8": "Cancellation is not supported on every blocking public method.",
+    "T8": "Canceling the entire task can interrupt manual HTTP/2 I/O. Use CancelSource to cancel one wait.",
 }
 EXCLUDED = {
     "A6b": "Append sessions only use s2s.",
