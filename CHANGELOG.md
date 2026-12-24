@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Include the current retry count in decoding, validation and session errors. Acknowledgments, read batches and heartbeats reset that count even on the same connection.
 - On a resumed read, check waiting HTTP/2 frames before reporting a heartbeat timeout. Canceling a poll leaves the original deadline in effect.
 - Keep the original status when a unary HTTP provider reports an incomplete error body after headers. The examples now use Blood's pooled HTTP client.
 - Preserve a received HTTP error status when a streaming error body times out or is cut short. Discard incomplete bodies even if the prefix looks like valid error JSON.

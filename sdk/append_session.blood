@@ -182,20 +182,21 @@ pub fn AppendSession.close(mut s: AppendSession) {
 /// Settle outstanding work after an unrecoverable local failure.
 pub fn AppendSession.fail_session(mut s: AppendSession, error: s2.errors.S2Error) {
     if s.closed().is_some() { return }
+    let cause = error.with_attempts(s.attempt)
     let any_uncertain = false
     for i in s.oldest..s.next_ticket {
         if s.entries.get_view(i) is .Some(entry) && entry.batch.is_some() && entry.uncertain { any_uncertain = true }
     }
-    let failure = error.finish_append(any_uncertain)
+    let failure = cause.finish_append(any_uncertain)
     s.state.failure = .Some(failure.clone())
     s.state.status = .Failed
-    let definite = error.has_no_side_effects()
+    let definite = cause.has_no_side_effects()
     let first = true
     for i in s.oldest..s.next_ticket {
         let .Some(entry) = s.entries.get_view(i) else { continue }
         if entry.batch.is_none() || !(entry.submission is .Accepted) { continue }
         let outcome = if entry.uncertain || (i < s.next_send && !definite) || (first && definite) {
-            error.finish_append(entry.uncertain)
+            cause.finish_append(entry.uncertain)
         } else {
             s2.errors.S2Error.close_session(s.context, .Some(failure.clone()))
         }

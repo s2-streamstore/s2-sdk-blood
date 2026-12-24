@@ -58,8 +58,7 @@ pub fn BasinListing.next(mut listing: BasinListing) -> Option<s2.types.BasinInfo
             if listing.include_deleted || item.deleted_at.is_none() { return .Some(move item) }
         }
         if !listing.pages.fetch_due() { return .None }
-        let page = S2Client.list_basins(listing.client, listing.pages.options)?
-        let ctx = context("list_basins", true)
+        let (page, ctx) = basins_page(listing.client, listing.pages.options)?
         listing.pages.accept(move page.basins, page.has_more, ctx, { info => info.name.clone() })?
     }
 }
@@ -85,8 +84,7 @@ pub fn StreamListing.next(mut listing: StreamListing) -> Option<s2.types.StreamI
             if listing.include_deleted || item.deleted_at.is_none() { return .Some(move item) }
         }
         if !listing.pages.fetch_due() { return .None }
-        let page = S2Basin.list_streams(listing.basin, listing.pages.options)?
-        let ctx = s2.errors.Context { operation: "list_streams", basin: .Some(listing.basin.name.clone()), read_only: true }
+        let (page, ctx) = streams_page(listing.basin, listing.pages.options)?
         listing.pages.accept(move page.streams, page.has_more, ctx, { info => info.name.clone() })?
     }
 }
@@ -107,8 +105,7 @@ pub fn AccessTokenListing.next(mut listing: AccessTokenListing) -> Option<s2.typ
     needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
 {
     if listing.pages.fetch_due() {
-        let page = S2Client.list_access_tokens(listing.client, listing.pages.options)?
-        let ctx = context("list_access_tokens", true)
+        let (page, ctx) = access_tokens_page(listing.client, listing.pages.options)?
         listing.pages.accept(move page.access_tokens, page.has_more, ctx, { info => info.id.clone() })?
     }
     (try listing.pages.items.pop()).ok()
@@ -130,8 +127,7 @@ pub fn NetworkPolicyListing.next(mut listing: NetworkPolicyListing) -> Option<s2
     needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
 {
     if listing.pages.fetch_due() {
-        let page = S2Client.list_network_policies(listing.client, listing.pages.options)?
-        let ctx = context("list_network_policies", true)
+        let (page, ctx) = network_policies_page(listing.client, listing.pages.options)?
         listing.pages.accept(move page.network_policies, page.has_more, ctx, { info => info.slug.clone() })?
     }
     (try listing.pages.items.pop()).ok()

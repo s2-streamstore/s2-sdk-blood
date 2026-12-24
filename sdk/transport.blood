@@ -172,6 +172,15 @@ pub fn execute(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync
     context: s2.errors.Context, safety: s2.retry.RetrySafety, absent_code: Option<str>, unbounded: bool = false)
     -> http.ClientResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
 {
+    let (response, _) = execute_with_context(config, flag, base, context, safety, absent_code, unbounded)?
+    move response
+}
+
+/// Return the successful attempt's context for decoding and validation errors.
+pub fn execute_with_context(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync.Atomic<bool>>, base: http.ClientRequest,
+    context: s2.errors.Context, safety: s2.retry.RetrySafety, absent_code: Option<str>, unbounded: bool = false)
+    -> (http.ClientResponse, s2.errors.Context) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+{
     check_open(flag, context)?
     let settings = config.settings()
     let base_req = base.clone()
@@ -193,7 +202,7 @@ pub fn execute(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync
                     let decoded = decoded_body(response, settings.compression, ctx)?
                     let result = response.clone()
                     result.body = move decoded
-                    return move result
+                    return (move result, move ctx)
                 }
                 after = retry_after(response.headers)
                 response_error(response, settings.compression, ctx)
@@ -204,7 +213,7 @@ pub fn execute(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync
             },
         }
         if error.server_error() is .Some(server) && server.status == 404 && absent_code.is_some() && server.code == absent_code {
-            return http.ClientResponse { status: 204 }
+            return (http.ClientResponse { status: 204 }, move ctx)
         }
         if !(if unbounded { error.is_retryable() } else { settings.retry.should_retry(n, safety, error) }) {
             if safety is .Append { .. } { fail error.finish_append(uncertain) }
