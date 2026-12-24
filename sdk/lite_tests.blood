@@ -252,6 +252,7 @@ priv fn exercise()
     drain_short_scopes(stream)?
     scoped_batches(stream)?
     cancel_ticket_wait(stream)?
+    cancel_manual_waits(stream)?
     basin.delete_stream(events)?
     stream_deleted = true
     client.delete_basin(name)?
@@ -437,6 +438,11 @@ priv fn cancel_inner_wait(writer: s2.ScopedProducer, ticket: u64)
         require((try writer.submit(record("canceled before acceptance")?)) is .Err(.AbortedError { .. }), "canceled submit was accepted")?
         require(writer.state().status is .Open && !writer.forget(ticket) && writer.try_wait(ticket)?.is_none(), "inspection aborted the producer")?
     }
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    stop.cancel()
+    require((try writer.submit(record("canceled record")?, .Some(stop))) is .Err(.AbortedError { .. }), "record signal ignored")?
+    require((try writer.wait(ticket, .Some(stop))) is .Err(.AbortedError { .. }), "ticket signal ignored")?
     require(writer.state().status is .Open && writer.try_wait(ticket)?.is_none(), "canceling a wait aborted the producer")?
 }
 
@@ -452,4 +458,59 @@ priv fn cancel_ticket_wait(stream: s2.S2Stream)
         require(writer.wait(ticket)?.seq_num == start, "ticket lost after cancellation")?
     }?
     require(stream.check_tail()?.seq_num == start + 1, "canceled wait lost or duplicated the write")?
+}
+
+// spec: r1 T8, A4c, A6, A7, A8a, R6b, R7
+priv fn cancel_manual_waits(stream: s2.S2Stream)
+    needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { s2.errors.S2Error }
+{
+    let start = stream.check_tail()?.seq_num
+    let reader = stream.read_session(s2.read_session.Query.from_seq_num(start))?
+    defer s2.LiveReadSession.release(move reader)
+    let writer = stream.append_session(.Some(.{ max_unacked_batches: 1 }))?
+    defer s2.LiveAppendSession.release(move writer)
+    let ticket = writer.submit(batch("one", start)?)?
+    let producer = stream.producer(.{ linger: 30.0, match_seq_num: .Some(start + 1), fencing_token: .Some("lite-fence") })?
+    defer s2.LiveProducer.release(move producer)
+    let next = producer.submit(record("two")?)?
+    scope {
+        let token = std.tasks.scope_token()
+        token.cancel()
+        require((try writer.submit(batch("never", start + 1)?)) is .Err(.AbortedError { .. }), "batch submit ignored cancellation")?
+        require((try writer.wait(ticket)) is .Err(.AbortedError { .. }), "batch wait ignored cancellation")?
+        require((try writer.flush()) is .Err(.AbortedError { .. }), "batch flush ignored cancellation")?
+        require((try writer.close()) is .Err(.AbortedError { .. }), "batch close wait ignored cancellation")?
+        require((try producer.submit(record("never")?)) is .Err(.AbortedError { .. }), "record submit ignored cancellation")?
+        require((try producer.wait(next)) is .Err(.AbortedError { .. }), "record wait ignored cancellation")?
+        require((try producer.flush()) is .Err(.AbortedError { .. }), "record flush ignored cancellation")?
+        require((try producer.close()) is .Err(.AbortedError { .. }), "record close wait ignored cancellation")?
+        require((try reader.poll_event()) is .Err(.AbortedError { .. }), "read poll ignored cancellation")?
+    }
+    require(writer.state().status is .Closing && writer.state().unacked_records == 1, "canceled close lost the batch")?
+    require(producer.state().status is .Closing && producer.state().unacked_records == 1, "canceled close lost the record")?
+    // Cancel a real socket wait at the tail. The next read must still use the same attempt.
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while !reader.wire.has_response() && std.sys.Clock.now() < deadline { let _ = reader.poll_event(5)? }
+    require(reader.wire.has_response(), "read did not reach the tail")?
+    let attempt = reader.request
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    scope {
+        let cancel = fork {
+            std.sys.Clock.sleep(std.time.millis(35))
+            stop.cancel()
+        }
+        defer std.tasks.Task.join_ok(move cancel)
+        let result = try reader.next_record(.Follow, .Some(stop))
+        require(result is .Err(.AbortedError { context }) && context.operation == "read_session.next", "read wait ignored cancellation")?
+    }
+    require(reader.state().is_open && reader.wire.has_response(), "canceling the read lost the connection")?
+    writer.close()?
+    require(writer.wait(ticket)?.start is .Some(position) && position.seq_num == start, "batch after canceled wait")?
+    producer.close()?
+    require(producer.wait(next)?.seq_num == start + 1, "record after canceled wait")?
+    require(reader.next_record()? is .Some(first) && first.position.seq_num == start && reader.request == attempt, "resuming the canceled read")?
+    require(reader.next_record()? is .Some(second) && second.position.seq_num == start + 1, "next read after cancellation")?
+    require(stream.check_tail()?.seq_num == start + 2, "unexpected append after cancellation")?
 }

@@ -770,7 +770,7 @@ priv fn paused_peer(move peer: std.os.Fd, mode: DuringPause, paused: std.sync.Wa
 }
 
 priv fn paused_reader(port: u16, mode: DuringPause, paused: std.sync.WaitFlag, ready: std.sync.WaitFlag) -> Result<bool, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     try {
         let origin = "http://127.0.0.1:$port"
@@ -784,7 +784,23 @@ priv fn paused_reader(port: u16, mode: DuringPause, paused: std.sync.WaitFlag, r
         let reader = stream.read_session(s2.read_session.Query.from_seq_num(0, .{ wait: .Some(1) }))?
         defer s2.LiveReadSession.release(move reader)
         if !(reader.next_event()? is .Some(.Heartbeat(_))) { return .Err("missing first heartbeat") }
-        if !(reader.poll_event(1)? is .Pending) { return .Err("expected a canceled wait") }
+        if !(reader.poll_event(1)? is .Pending) { return .Err("expected a pending poll") }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        scope {
+            let cancel = fork {
+                std.sys.Clock.sleep(std.time.millis(30))
+                stop.cancel()
+            }
+            defer std.tasks.Task.join_ok(move cancel)
+            let result = try reader.next_batch_event(.Some(stop))
+            if !(result is .Err(.AbortedError { context }) && context.operation == "read_session.next" && context.read_only) {
+                return .Err("pending batch wait did not cancel")
+            }
+        }
+        if !(reader.state().is_open && (try reader.next_event(.Some(stop))) is .Err(.AbortedError { .. })) {
+            return .Err("reusing a canceled signal changed the reader")
+        }
         paused.notify_all()
         if !ready.wait_timeout(2_000_000_000) { return .Err("stalled peer") }
         // Advance only this client's clock. The socket and the peer are real.

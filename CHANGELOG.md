@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Stop unary retries on task cancellation. Pass an optional `std.tasks.CancelSource` to a writer or read wait to keep the session and its connection available for the next call.
 - Cancel a nested task's wait without aborting the shared writer or losing other tasks' accepted writes.
 - Use `stream.with_append_session()` to submit prepared batches concurrently while a worker handles acknowledgments and retries. Both scoped writers now support explicit `close()` and `abort()`.
 - Include the current retry count in decoding, validation and session errors. Acknowledgments, read batches and heartbeats reset that count even on the same connection.

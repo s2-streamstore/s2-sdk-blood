@@ -301,6 +301,41 @@ producer, `writer.try_wait(ticket)?` returns the settled acknowledgment or
 `.None` while the worker is still sending. On a manual producer or append session, call
 `drive()` to make progress between checks.
 
+### Cancel a wait
+
+Pass a borrowed `std.tasks.CancelSource` to interrupt one pending wait.
+For example, a worker can read until a window closes while another task
+calls `stop.cancel()`. The same reader can continue with a fresh signal or
+no signal.
+
+```blood
+let stop = std.tasks.CancelSource.new()
+defer std.tasks.CancelSource.close(move stop)
+scope {
+    let timer = fork {
+        std.sys.Clock.sleep(std.time.millis(100))
+        stop.cancel()
+    }
+    defer std.tasks.Task.join_ok(move timer)
+    let result = try reader.next_record(.Follow, .Some(stop))
+    if result is .Err(error) && !(error is .AbortedError { .. }) { fail error.clone() }
+    if result is .Ok(.Some(record)) { std.sys.Stdio.eprintln("Read ${record.position.seq_num}") }
+}
+```
+
+The signal is an optional last argument on all live read methods that
+retrieve records or events, and on `submit`, `wait`, `flush` and `close`
+for manual and scoped writers. Canceling the wait for a flush or close
+leaves the flush or close in progress. A settled ticket still returns its
+original result. Canceling the signal never aborts the session.
+
+Manual sessions observe signals between transport steps. A connect or
+write can take longer than a read poll. Canceling the entire Blood task
+during manual socket I/O can interrupt the underlying HTTP/2 connection.
+Use a separate signal to keep that connection alive. A unary call observes
+task cancellation before sending, between body reads and during backoff.
+A canceled append may already have taken effect.
+
 For lower-level control use `drive()` and the underlying state machine.
 Finish a manual pull and collect its item before switching views. See the
 [streaming example](examples/streaming.blood) for a runnable program.

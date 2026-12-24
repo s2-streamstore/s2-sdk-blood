@@ -21,7 +21,7 @@ GAPS = {
     "C11": "Manually driven writers still require exclusive access. Both scoped writers can be shared.",
     "C12": "Closing a client cannot interrupt every parked session or blocked unary attempt.",
     "C13": "Streaming opens a connection per attempt, with no client-owned HTTP/2 pool.",
-    "T8": "Wait cancellation is not available across all public blocking calls.",
+    "T8": "CancelSource preserves waits. Canceling the entire task can interrupt manual HTTP/2 I/O.",
 }
 EXCLUDED = {
     "A6b": "Only s2s is used for append sessions.",
