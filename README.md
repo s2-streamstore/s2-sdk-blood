@@ -243,11 +243,12 @@ if reader.next_event()? is .Some(event) {
 }
 ```
 
-`reader.close()` discards buffered records and ends the request. Further
-normal reads fail with `SessionClosedError`. Use `reader.abort()` to signal
-`AbortedError` instead. When already caught up, `.UntilCaughtUp` still
-returns `.None` immediately, even after shutdown. Keep the deferred
-`release` in either case.
+On an open reader, `reader.close()` discards buffered records and ends the
+request. Further normal reads fail with `SessionClosedError`. Use
+`reader.abort()` to signal `AbortedError` instead. Closing is always safe
+to repeat. If the reader already failed or was aborted, only iteration
+reports that original error. When already caught up, `.UntilCaughtUp` still
+returns `.None` immediately, even after shutdown. Keep the deferred `release`.
 
 For a worker that alternates reads with other work, use `poll_event()` or
 `poll_batch_event()`. Each call consumes a buffered event or takes one
