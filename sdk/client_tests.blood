@@ -519,13 +519,13 @@ priv fn cancel_writer(port: u16, producer: bool, stop: StopWriter, sent: std.syn
         while !sent.is_set() && std.sys.Clock.now() < deadline { writer.drive(1)? }
         if !sent.is_set() { return false }
         if stop is .Abort { writer.abort() } else { client.close() }
+        if !reset.wait_timeout(3_000_000_000) { return false }
         if !(writer.state().status is .Failed) || writer.state().unacked_records != 0 { return false }
         if !((try writer.try_wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
         if stop is .ClientFlush && !((try writer.flush()) is .Err(.AbortedError { .. })) { return false }
         if stop is .ClientClose && !((try writer.close()) is .Err(.AbortedError { .. })) { return false }
-        if !(stop is .ClientWait) && !reset.wait_timeout(3_000_000_000) { return false }
         if !((try writer.wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
-        return reset.wait_timeout(3_000_000_000)
+        return true
     }
     let writer = stream.append_session()?
     defer s2.LiveAppendSession.release(move writer)
@@ -533,13 +533,13 @@ priv fn cancel_writer(port: u16, producer: bool, stop: StopWriter, sent: std.syn
     while !sent.is_set() && std.sys.Clock.now() < deadline { writer.drive(1) }
     if !sent.is_set() { return false }
     if stop is .Abort { writer.abort() } else { client.close() }
+    if !reset.wait_timeout(3_000_000_000) { return false }
     if !(writer.state().status is .Failed) || writer.state().unacked_records != 0 { return false }
     if !((try writer.try_wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
     if stop is .ClientFlush && !((try writer.flush()) is .Err(.AbortedError { .. })) { return false }
     if stop is .ClientClose && !((try writer.close()) is .Err(.AbortedError { .. })) { return false }
-    if !(stop is .ClientWait) && !reset.wait_timeout(3_000_000_000) { return false }
     if !((try writer.wait(ticket)) is .Err(e) && e.root_cause() is .AbortedError { .. }) { return false }
-    reset.wait_timeout(3_000_000_000)
+    true
 }
 
 // spec: r1 A6, A6a, A7, A8c, A9, C12, T10
@@ -997,6 +997,69 @@ test "scoped writers pipeline two batches before the first ack and reset before 
                     assert server && ok
                 }
             }
+        }
+    }
+}
+
+// spec: r1 C12, R7, R9d, T10
+priv fn parked_reader(port: u16, closed: std.sync.WaitFlag) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { s2.errors.S2Error }
+{
+    let origin = "http://127.0.0.1:$port"
+    let client = s2.S2Client.new("test", s2.endpoints.Endpoints.new(origin, origin)?)?
+    defer s2.S2Client.release(move client)
+    let basin = client.basin("examples")?
+    defer s2.S2Basin.release(move basin)
+    let stream = basin.stream("events")?
+    defer s2.S2Stream.release(move stream)
+    let reader = stream.read_session(s2.read_session.Query.from_seq_num(7))?
+    defer s2.LiveReadSession.release(move reader)
+    if !(reader.next_event()? is .Some(.Heartbeat(tail)) && tail.seq_num == 7) { return false }
+    client.close()
+    client.close()
+    // No release, further pull or even a state check until the peer observes teardown.
+    if !closed.wait_timeout(2_000_000_000) { return false }
+    let state = reader.state()
+    if state.is_open || state.next_seq_num != .Some(7) || !state.is_caught_up { return false }
+    let result = try reader.next_record()
+    result is .Err(e) && e is .AbortedError { .. } && e.has_no_side_effects()
+}
+
+priv fn expect_parked_close(move peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, s2.errors.S2Error }
+{
+    let sock = http.H2Socket.accept(move peer, http.H2Config.streaming())?
+    defer http.H2Socket.close(move sock)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 4000)
+    let .Some(.Headers { stream, .. }) = sock.next_stream(deadline)? else { return false }
+    sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "s2s/proto")], false)?
+    let batch = s2.proto.ReadBatch { records: [], tail: .Some(pos(7)) }
+    sock.send_data(stream, s2.s2s.encode(s2.proto.encode_read_batch(batch), .None, false)?, false)?
+    sock.flush(deadline)?
+    let .Some(.Reset { stream: id, .. }) = sock.next_stream(deadline)? else { return false }
+    id == stream
+}
+
+// spec: r1 C12, R7, R9d, T10
+test "closing a client tears down a parked reader before any further pull" {
+    provide { http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let closed = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move closed)
+        scope {
+            let client = fork { parked_reader(port, closed) ?? false }
+            let served = match move accept_peer(listener) {
+                .Some(peer) => expect_parked_close(move peer) ?? false,
+                .None => false,
+            }
+            if served { closed.notify_all() }
+            let ok = std.tasks.Task.join_ok(move client)
+            assert served
+            assert ok
         }
     }
 }

@@ -101,6 +101,8 @@ pub fn main() fails { s2.errors.S2Error } {
 
 `http.Client.Host` provides Blood's task pool, DNS, system services, and a pooled HTTPS client. If your app already provides those services, supply `http.Client.Live` inside that scope instead. For local plaintext HTTP against S2 Lite, see [`examples/quickstart.blood`](examples/quickstart.blood).
 
+Call `client.close()` to shut down the client and its sessions. Releasing a client, basin, or stream handle alone leaves existing sessions usable.
+
 ### Streaming writes
 
 Use `stream.with_producer()` to batch records in the background while your code does other work (requires `std.tasks.Tasks = std.tasks.PoolTasks` and `std.sys.Host`):
@@ -247,7 +249,7 @@ Run `python3 tools/conformance.py` (or `--json`) for an uncached conformance rep
 - Blood 0.0.19 is pre-alpha and its TLS and cryptography are unaudited. Do not use it in production.
 - Single-request calls share the HTTP client's connection pool; streaming opens a new HTTP/2 connection per attempt.
 - Use an HTTP provider that returns headers before reading the body (such as `http.Client.Live` or `http.Client.Reactor`) and does not follow redirects. Buffering providers like `http.ClientFetch` can drop the HTTP status if a body read times out.
-- `client.close()` rejects new operations, but doesn't immediately cancel in-flight requests or undriven manual sessions.
+- `client.close()` rejects new operations and closes parked session sockets. Blocked DNS lookups, connects, and active I/O may finish before observing shutdown.
 - `with_producer()` and `with_append_session()` need an available worker thread in `PoolTasks`, and a stalled connection attempt can delay scope exit.
 
 ## Feedback and contributing

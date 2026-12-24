@@ -239,6 +239,14 @@ priv fn exercise()
     defer s2.S2Basin.release(move other_basin)
     let other_stream = other_basin.stream(events)?
     defer s2.S2Stream.release(move other_stream)
+    // spec: r1 C12, R9d
+    let left = other_stream.read_session(s2.read_session.Query.from_seq_num(1))?
+    defer s2.LiveReadSession.release(move left)
+    let right = other_stream.read_session(s2.read_session.Query.from_seq_num(2))?
+    defer s2.LiveReadSession.release(move right)
+    require(left.next_record()? is .Some(a) && a.position.seq_num == 1, "first reader")?
+    require(right.next_record()? is .Some(b) && b.position.seq_num == 2, "second reader")?
+    require(left.wire.has_response() && right.wire.has_response(), "expected two parked reads")?
     let closed = try other_stream.with_producer(.{ linger: 10.0 }) { writer =>
         let first = writer.submit(record("one")?)?
         let second = writer.submit(record("two")?)?
@@ -249,6 +257,14 @@ priv fn exercise()
         require((try writer.wait(second)) is .Err(error) && error.root_cause() is .AbortedError { .. }, "second ticket")?
     }
     require(closed is .Err(.AbortedError { .. }), "closed client")?
+    require(!left.wire.has_response() && !right.wire.has_response(), "client left a reader parked")?
+    require((try left.next_record()) is .Err(.AbortedError { .. }) && (try right.next_record()) is .Err(.AbortedError { .. }),
+        "client shutdown delivered a buffered record")?
+    let survivor = release_parent_handles(name, events)?
+    defer s2.LiveReadSession.release(move survivor)
+    require(survivor.wire.has_response() && survivor.next_record()? is .Some(item) && item.position.seq_num == 2,
+        "dropping a handle ended its session")?
+    survivor.close()
     drain_short_scopes(stream)?
     scoped_batches(stream)?
     cancel_ticket_wait(stream)?
@@ -513,4 +529,21 @@ priv fn cancel_manual_waits(stream: s2.S2Stream)
     require(reader.next_record()? is .Some(first) && first.position.seq_num == start && reader.request == attempt, "resuming the canceled read")?
     require(reader.next_record()? is .Some(second) && second.position.seq_num == start + 1, "next read after cancellation")?
     require(stream.check_tail()?.seq_num == start + 2, "unexpected append after cancellation")?
+}
+
+// spec: r1 C12
+priv fn release_parent_handles(name: str, events: str) -> s2.LiveReadSession
+    needs { std.sys.Env, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { s2.errors.S2Error }
+{
+    let client = s2.S2Client.from_env()?
+    defer s2.S2Client.release(move client)
+    let basin = client.basin(name)?
+    defer s2.S2Basin.release(move basin)
+    let stream = basin.stream(events)?
+    defer s2.S2Stream.release(move stream)
+    let reader = stream.read_session(s2.read_session.Query.from_seq_num(1))?
+    errdefer s2.LiveReadSession.release(move reader)
+    require(reader.next_record()? is .Some(item) && item.position.seq_num == 1, "reader before handle release")?
+    move reader
 }

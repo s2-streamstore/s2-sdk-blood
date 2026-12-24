@@ -1,0 +1,136 @@
+namespace s2.transport
+
+// Each manual driver owns one slot. Between steps it parks its connection
+// there. The client has a receiver, so it can take the socket without
+// requiring another call on the session or waiting on the driver's I/O.
+priv struct ParkedSocket {
+    stream: u32,
+    socket: http.H2Socket,
+}
+
+priv struct Registration {
+    key: u64,
+    receiver: std.sync.Receiver<ParkedSocket>,
+}
+
+priv struct Registry {
+    next: u64 = 0,
+    entries: Vec<Registration>,
+}
+
+pub linear struct Sessions {
+    priv registry: std.sync.Shared<std.sync.Mutex<Registry>>,
+}
+
+pub fn Sessions.new() -> Sessions {
+    Sessions { registry: std.sync.Shared.new_mutex(Registry { entries: Vec.new_linear<Registration>() }) }
+}
+
+pub fn Sessions.share(s: Sessions) -> Sessions { Sessions { registry: s.registry.share() } }
+
+priv fn Sessions.register(s: Sessions, slot: std.sync.Channel<ParkedSocket>) -> u64 {
+    let receiver = slot.with_receiver { r => r.share() }
+    s.registry.with_mutex { mut registry =>
+        let key = registry.next
+        registry.next += 1
+        registry.entries.push_linear(Registration { key, receiver: move receiver })
+        key
+    }
+}
+
+priv fn Sessions.unregister(s: Sessions, key: u64) {
+    s.registry.with_mutex { mut registry =>
+        for i in 0..registry.entries.len_linear() {
+            if registry.entries[i].key == key {
+                if (try registry.entries.swap_remove(i)) is .Ok(entry) {
+                    let Registration { receiver, .. } = move entry
+                    std.sync.Receiver.release(move receiver)
+                }
+                break
+            }
+        }
+    }
+}
+
+pub fn Sessions.close(s: Sessions) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let entries = s.registry.with_mutex { mut registry =>
+        let current = Vec.new_linear<Registration>()
+        std.mem.swap(mut registry.entries, mut current)
+        move current
+    }
+    // One best-effort reset budget for the whole registry. No state lock
+    // is held while taking sockets, discarding output or closing connections.
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5)
+    for entry in move entries {
+        let Registration { receiver, .. } = move entry
+        defer std.sync.Receiver.release(move receiver)
+        if receiver.try_recv() is .Ok(parked) {
+            let ParkedSocket { socket, stream } = move parked
+            reset_socket(move socket, stream, deadline)
+        }
+    }
+}
+
+// Dropping a handle does not close any connection. The session retains
+// ownership of the slot and a share of the registry until its own release.
+pub fn Sessions.release(move s: Sessions) {
+    let Sessions { registry } = move s
+    std.sync.Shared.release_mutex_with(move registry) { move state =>
+        let Registry { entries, .. } = move state
+        for entry in move entries {
+            let Registration { receiver, .. } = move entry
+            std.sync.Receiver.release(move receiver)
+        }
+    }
+}
+
+priv struct Parking {
+    key: u64,
+    slot: std.sync.Channel<ParkedSocket>,
+}
+
+priv fn release_parking(move p: Parking, sessions: Sessions) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Parking { key, slot } = move p
+    sessions.unregister(key)
+    std.sync.Channel.close_drain(move slot) { move parked =>
+        let ParkedSocket { socket, .. } = move parked
+        http.H2Socket.close(move socket)
+    }
+}
+
+priv fn has_socket(w: SessionWire) -> bool {
+    w.socket.is_some() || (w.parking is .Some(p) && p.slot.len() != 0)
+}
+
+pub fn SessionWire.park(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(socket) = move w.socket.take() else { return }
+    let parking = match move w.parking.take() {
+        .Some(p) => move p,
+        .None => {
+            let slot = std.sync.Channel.new<ParkedSocket>(1)
+            let key = w.sessions.register(slot)
+            Parking { key, slot: move slot }
+        },
+    }
+    let sent = parking.slot.try_send(ParkedSocket { stream: w.id, socket: move socket })
+    let next: Option<Parking> = .Some(move parking)
+    std.mem.swap(mut w.parking, mut next)
+    if move next is .Some(old) { release_parking(move old, w.sessions) }
+    match move sent {
+        .Ok(()) => {
+            // Shutdown can race with registration or with the handoff.
+            if w.client_is_closed() { w.reset() }
+        },
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            let ParkedSocket { socket, stream } = move item
+            reset_socket(move socket, stream, http.read_deadline(std.sys.Clock.now(), 5))
+        },
+    }
+}
+
+pub fn SessionWire.resume(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if w.parking is .Some(p) && p.slot.try_recv() is .Ok(parked) {
+        let ParkedSocket { socket, .. } = move parked
+        put_socket(mut w.socket, move socket)
+    }
+}

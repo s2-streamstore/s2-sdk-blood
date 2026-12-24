@@ -6,6 +6,8 @@ pub linear struct SessionWire {
     priv route: Route,
     priv path: str,
     priv context: s2.errors.Context,
+    priv sessions: Sessions,
+    priv parking: Option<Parking> = .None,
     priv socket: Option<http.H2Socket> = .None,
     priv id: u32 = 0,
     priv decoder: s2.s2s.Decoder,
@@ -27,8 +29,9 @@ pub enum SessionEvent {
     Pending,
 }
 
-pub fn SessionWire.new(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync.Atomic<bool>>, route: Route, path: str, context: s2.errors.Context) -> SessionWire {
-    SessionWire { config: config.clone(), flag: flag.share(), route: route.clone(), path: path.clone(),
+pub fn SessionWire.new(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync.Atomic<bool>>, route: Route, path: str, context: s2.errors.Context, owners: Option<view Sessions> = .None) -> SessionWire {
+    let sessions = if owners is .Some(s) { s.share() } else { Sessions.new() }
+    SessionWire { sessions: move sessions, config: config.clone(), flag: flag.share(), route: route.clone(), path: path.clone(),
         context: context.clone(), decoder: s2.s2s.Decoder.new(context, config.settings().compression) }
 }
 
@@ -36,11 +39,11 @@ pub fn SessionWire.client_is_closed(w: SessionWire) -> bool { closed(w.flag) }
 
 /// After non-2xx headers the wire owns the request deadline. Expiry
 /// preserves the known status instead of failing the attempt as a timeout.
-pub fn SessionWire.receiving_error(w: SessionWire) -> bool { w.status >= 300 && w.socket.is_some() }
+pub fn SessionWire.receiving_error(w: SessionWire) -> bool { w.status >= 300 && has_socket(w) }
 
 /// Once response headers arrive, poll for any buffered frames before
 /// expiring a heartbeat wait, even if the previous pull was canceled.
-pub fn SessionWire.has_response(w: SessionWire) -> bool { w.status != 0 && w.socket.is_some() }
+pub fn SessionWire.has_response(w: SessionWire) -> bool { w.status != 0 && has_socket(w) }
 
 /// A pending step may have consumed part of a frame. Only a read wait
 /// timeout establishes that the transport has no more input ready.
@@ -51,7 +54,9 @@ pub fn SessionWire.set_timeouts(mut w: SessionWire, connection: f64, request: f6
 }
 
 pub fn SessionWire.release(move w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let SessionWire { flag, socket, .. } = move w
+    let SessionWire { flag, socket, sessions, parking, .. } = move w
+    if move parking is .Some(p) { release_parking(move p, sessions) }
+    Sessions.release(move sessions)
     match move socket { .Some(s) => http.H2Socket.close(move s), .None => () }
     std.sync.Shared.release_atomic(move flag)
 }
@@ -64,15 +69,18 @@ pub fn SessionWire.discard(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll
     }
 }
 
+priv fn reset_socket(move socket: http.H2Socket, id: u32, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    socket.drop_queued_data(id)
+    socket.cancel(id)
+    socket.flush(deadline) ?? ()
+    http.H2Socket.close(move socket)
+}
+
 pub fn SessionWire.reset(mut w: SessionWire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.resume()
     let socket = w.socket.take()
     match move socket {
-        .Some(s) => {
-            s.drop_queued_data(w.id)
-            s.cancel(w.id)
-            s.flush(http.read_deadline(std.sys.Clock.now(), 20)) ?? ()
-            http.H2Socket.close(move s)
-        },
+        .Some(s) => reset_socket(move s, w.id, http.read_deadline(std.sys.Clock.now(), 20)),
         .None => (),
     }
 }
