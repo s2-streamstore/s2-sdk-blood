@@ -51,7 +51,7 @@ Upgrading from v0.1.0? See the [upgrade notes](CHANGELOG.md#upgrading-from-010).
 
 Copy the `s2` and `http` dependencies and the three capability grants from [`starter/package.blood`](starter/package.blood) into your `package.blood` (in a workspace, put the grants in `workspace.blood`).
 
-Pick a [release tag](https://github.com/s2-streamstore/s2-sdk-blood/releases) and use the README at that tag. The examples below track `main`. To use unreleased changes, replace `tag` with `rev` and pin a full commit SHA, as in [Afterimage](https://github.com/s2-streamstore/afterimage/blob/main/package.blood).
+Pick a [release tag](https://github.com/s2-streamstore/s2-sdk-blood/releases) and follow the README at that tag (the examples below track `main`). To use unreleased changes, replace `tag` with `rev` pinned to a full commit SHA, as in [Afterimage](https://github.com/s2-streamstore/afterimage/blob/main/package.blood).
 
 Keep `path: "sdk"`. Blood requires apps to grant capabilities to transitive dependencies, and your app configures the `http` client directly.
 
@@ -103,7 +103,7 @@ pub fn main() fails { s2.errors.S2Error } {
 
 `http.Client.Host` provides Blood's task pool, DNS, system services, and a pooled HTTPS client. If your app already provides those services, supply `http.Client.Live` inside that scope instead. For local plaintext HTTP against S2 Lite, see [`examples/quickstart.blood`](examples/quickstart.blood).
 
-You can share client, basin, and stream handles across tasks. Call `client.close()` to shut down the client and its sessions. Releasing a handle alone leaves existing sessions usable.
+Client, basin, and stream handles can be shared across tasks. Call `client.close()` to shut down the client and its sessions; releasing a handle alone leaves existing sessions open.
 
 ### Streaming writes
 
@@ -170,15 +170,15 @@ All read methods share one cursor, so you can switch between them freely:
 - `poll_event(ms)` and `poll_batch_event(ms)` return a buffered event or run one transport step (useful in loops doing other work; keep network I/O off UI threads since connects and writes can take longer than `ms`).
 - `state()` returns the next sequence number, last observed tail, and open/caught-up flags.
 - `close()` and `abort()` stop an open reader and discard unread records (further reads fail with `SessionClosedError` or `AbortedError`).
-- To stop a reader from another task, take `let control = reader.control()` before reading and call `control.close()` or `control.abort()`. Release it with `defer s2.ReadControl.release(move control)`.
+- `reader.control()` creates a handle before reading so another task can call `control.close()` or `control.abort()` (release it with `s2.ReadControl.release(move control)`).
 
 See [`examples/streaming.blood`](examples/streaming.blood) for a complete runnable example.
 
 ### Canceling a wait
 
-Pass a `std.tasks.CancelSource` as the last argument to a read or writer wait, for example `reader.next_record(.Follow, .Some(stop))` or `writer.wait(ticket, .Some(stop))`. Calling `stop.cancel()` interrupts the wait with `AbortedError`. You can resume reading, wait for the same ticket, or call `close()` again to finish draining.
+Pass a `std.tasks.CancelSource` as the last argument to a read or writer wait (for example, `reader.next_record(.Follow, .Some(stop))` or `writer.wait(ticket, .Some(stop))`). Calling `stop.cancel()` interrupts that wait with `AbortedError` while keeping the session open, so you can keep reading, wait on the ticket again, or re-run `close()` to finish draining.
 
-Manual sessions check the signal between transport steps. Canceling the entire task during socket I/O can break the connection.
+Manual sessions check for cancellation between I/O steps; canceling the whole task mid-request can break the connection.
 
 ### Errors
 
@@ -256,7 +256,7 @@ Run `python3 tools/conformance.py` (or `--json`) for an uncached conformance rep
 - Blood 0.0.19 is pre-alpha and its TLS and cryptography are unaudited. Do not use it in production.
 - Single-request calls share the HTTP client's connection pool; streaming opens a new HTTP/2 connection per attempt.
 - Use an HTTP provider that returns headers before reading the body (such as `http.Client.Live` or `http.Client.Reactor`) and does not follow redirects. Buffering providers like `http.ClientFetch` can drop the HTTP status if a body read times out.
-- `client.close()` rejects new operations and closes parked session sockets. Blocked DNS lookups, connects, and active I/O may finish before observing shutdown.
+- `client.close()` rejects new operations and closes idle session sockets, though in-flight DNS lookups, connects, and active I/O may finish first.
 - `with_producer()` and `with_append_session()` need an available worker thread in `PoolTasks`, and a stalled connection attempt can delay scope exit.
 
 ## Feedback and contributing
