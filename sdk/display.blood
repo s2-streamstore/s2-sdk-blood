@@ -1,0 +1,66 @@
+namespace s2
+
+// Format only selected fields. Deriving Show would expose credentials,
+// record contents and arbitrary response text in a caller's diagnostics.
+impl std.Show for S2Client {
+    fn show(c: Self, mut out: str) {
+        out.push(if s2.transport.closed(c.flag) { "S2Client(closed)" } else { "S2Client(open)" })
+    }
+}
+
+impl std.Show for S2Basin {
+    fn show(b: Self, mut out: str) { out.push("S2Basin(${std.json.encode(b.name)})") }
+}
+
+impl std.Show for S2Stream {
+    fn show(s: Self, mut out: str) {
+        out.push("S2Stream(${std.json.encode(s.basin)}, ${std.json.encode(s.name)})")
+    }
+}
+
+impl std.Show for s2.endpoints.ClientConfig {
+    fn show(c: Self, mut out: str) {
+        out.push("ClientConfig(max_attempts=${c.settings().retry.max_attempts})")
+    }
+}
+
+impl std.Show for s2.keys.EncryptionKey {
+    fn show(_key: Self, mut out: str) { out.push("EncryptionKey([redacted])") }
+}
+
+impl std.Show for s2.types.IssueAccessTokenResponse {
+    fn show(_response: Self, mut out: str) { out.push("IssueAccessTokenResponse([redacted])") }
+}
+
+impl std.Show for s2.records.AppendRecord {
+    fn show(r: Self, mut out: str) { out.push("AppendRecord(metered_bytes=${r.metered_bytes()})") }
+}
+
+impl std.Show for s2.records.SequencedRecord {
+    fn show(r: Self, mut out: str) {
+        out.push("SequencedRecord(seq_num=${r.position.seq_num}, metered_bytes=${r.metered_bytes()})")
+    }
+}
+
+impl std.Show for s2.records.AppendBatch {
+    fn show(b: Self, mut out: str) {
+        out.push("AppendBatch(records=${b.records().len}, metered_bytes=${b.metered_bytes()})")
+    }
+}
+
+impl std.Show for s2.errors.ServerError {
+    fn show(e: Self, mut out: str) { out.push("HTTP ${e.status}") }
+}
+
+impl std.Show for s2.errors.S2Error {
+    fn show(e: Self, mut out: str) {
+        out.push(e.kind())
+        match e {
+            .ServerError(server) | .SeqNumMismatchError { server, .. } |
+            .FencingTokenMismatchError { server, .. } | .ReadUnwrittenError { server, .. } => out.push(" ($server)"),
+            .SessionClosedError { failure: .Some(inner), .. } => out.push(" (${inner.view()})"),
+            .IndefiniteAppendError { final_attempt_error } => out.push(" ($final_attempt_error)"),
+            _ => (),
+        }
+    }
+}

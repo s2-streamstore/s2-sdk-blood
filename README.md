@@ -178,6 +178,10 @@ Pass a `std.tasks.CancelSource` as the last argument to a read or writer wait, f
 
 Manual sessions check the signal between transport steps. Canceling the entire task during socket I/O can break the connection.
 
+### Errors
+
+Use `"$error"` for a short description such as `ServerError (HTTP 404)`. `error.message()` includes more detail and may contain the server's response body. Use `error.server_error()` to check the status and code.
+
 ### Management
 
 List resources lazily with `list_all_streams()`, `list_all_basins()`, `list_all_access_tokens()`, and `list_all_network_policies()`:

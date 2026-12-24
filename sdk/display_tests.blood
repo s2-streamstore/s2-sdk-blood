@@ -1,0 +1,54 @@
+namespace s2.display_tests
+
+// spec: r1 L3
+test "formatted handles and configuration omit access tokens and encryption keys" {
+    provide { std.sys.Host } {
+        let token = "test-token-private"
+        let settings = s2.retry.ClientSettings { retry: .{ max_attempts: 7 } }
+        let config = s2.endpoints.ClientConfig.with_settings(token, s2.endpoints.Endpoints.defaults(), settings)?
+        let client = s2.S2Client.new(token)?
+        defer s2.S2Client.release(move client)
+        let basin = client.basin("examples")?
+        defer s2.S2Basin.release(move basin)
+        let key = s2.keys.EncryptionKey.from_bytes(b"test-key-private")?
+        let stream = basin.stream("hello\nworld", .Some(key.clone()))?
+        defer s2.S2Stream.release(move stream)
+        let issued = s2.types.IssueAccessTokenResponse { access_token: token.clone() }
+        assert "$config" == "ClientConfig(max_attempts=7)"
+        assert "$client" == "S2Client(open)"
+        assert "$basin" == r#"S2Basin("examples")"#
+        assert "$stream" == r#"S2Stream("examples", "hello\nworld")"#
+        assert "$key" == "EncryptionKey([redacted])"
+        assert "$issued" == "IssueAccessTokenResponse([redacted])"
+        assert issued.access_token == token
+        client.close()
+        assert "$client" == "S2Client(closed)"
+    }
+}
+
+// spec: r1 L3, D3
+test "formatted records and batches report sizes without bodies, headers or fencing tokens" {
+    let headers: Vec<s2.records.Header> = [s2.records.Header { name: b"name".to_vec(), value: b"value".to_vec() }]
+    let record = s2.records.AppendRecord.new(b"data".to_vec(), headers.clone())?
+    let read = s2.records.SequencedRecord {
+        body: b"data".to_vec(), headers: move headers, position: .{ seq_num: 42, timestamp: 0 },
+    }
+    assert "$record" == "AppendRecord(metered_bytes=23)"
+    assert "$read" == "SequencedRecord(seq_num=42, metered_bytes=23)"
+    let batch = s2.records.AppendBatch.new([move record], .None, .Some("fence"))?
+    assert "$batch" == "AppendBatch(records=1, metered_bytes=23)"
+}
+
+// spec: r1 L3, E2, E5b, E6
+test "formatted SDK errors keep status and wrapper types without including response text" {
+    let context = s2.errors.Context { operation: "append", stream: .Some("private") }
+    let error = s2.errors.from_http_response(context, 412, std.bytes.of_str(r#"{"fencing_token_mismatch":"private-fence","message":"private"}"#))
+    assert "$error" == "FencingTokenMismatchError (HTTP 412)"
+    let wrapped = s2.errors.S2Error.close_session(context, .Some(error.finish_append(true)))
+    assert "$wrapped" == "SessionClosedError (IndefiniteAppendError (FencingTokenMismatchError (HTTP 412)))"
+    let proxy = s2.errors.from_http_response(context, 502, b"private proxy body")
+    assert "$proxy" == "ServerError (HTTP 502)"
+    assert proxy.message() == "append stream=private: private proxy body"
+    let invalid = s2.errors.validation("user operation", "private")
+    assert "$invalid" == "ValidationError"
+}

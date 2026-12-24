@@ -10,6 +10,7 @@
 
 ### Added
 
+- `std.Show` for handles, client configuration, keys, issued tokens, records, batches, and errors. String interpolation omits credentials, record contents, and server response text.
 - `reader.control()` to close or abort a read session from another task.
 - Optional `std.tasks.CancelSource` on read and writer waits to interrupt a wait while keeping the session open.
 - Scoped background writers: `stream.with_producer()` for automatic record batching and `stream.with_append_session()` for prepared batches. Both drain accepted writes on scope exit, support `flush()`, `close()`, `abort()`, and `try_wait()`, and allow concurrent tasks (canceling a child task's wait does not abort the shared writer).
