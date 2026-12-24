@@ -1,6 +1,14 @@
 import unittest
 
-from conformance import audit, requirements
+from conformance import (
+    EXCLUDED,
+    GAPS,
+    ROOT,
+    audit,
+    coverage,
+    requirements,
+    tagged_rules,
+)
 
 
 class ReportTests(unittest.TestCase):
@@ -51,6 +59,19 @@ class ReportTests(unittest.TestCase):
         output = "\n".join(self.lines).replace("#2 D4", "#2 D5")
         _, _, tested = audit(output, self.vectors)
         self.assertNotIn("D5", tested)
+        rules = [*GAPS, *EXCLUDED, "D4", "A5"]
+        with self.assertRaisesRegex(ValueError, "D5"):
+            coverage(rules, set(), tested, self.vectors)
+        self.assertEqual(
+            coverage([*rules, "D5"], set(rules), tested, self.vectors), ["D5"]
+        )
+
+    def test_offline_producer_fork_counts_without_lite(self):
+        self.assertIn("A3", tagged_rules(False))
+        self.assertLessEqual(tagged_rules(False), tagged_rules(True))
+        # Only the opt-in integration test belongs in the gated file.
+        source = (ROOT / "sdk/lite_tests.blood").read_text(encoding="utf-8")
+        self.assertEqual(source.count('\ntest "'), 1)
 
     def test_lettered_rules_and_chapter_boundaries(self):
         spec = "## A. Appending\n9. **State.**\n    - **a. Bytes.**\n## Terms\n1. **Other.**"

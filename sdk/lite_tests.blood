@@ -356,17 +356,3 @@ test "live s2-lite management, unary operations and HTTP/2 sessions" {
         if ran { std.sys.Stdio.write_out("s2-lite live integration exercised\n")? }
     }
 }
-
-// spec: r1 A3
-test "inline producer fork fails before calling the body" {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Host, http.DnsLookup } {
-        let client = s2.S2Client.new("ignored")?
-        defer s2.S2Client.release(move client)
-        let basin = client.basin("inline-test")?
-        defer s2.S2Basin.release(move basin)
-        let stream = basin.stream("events")?
-        defer s2.S2Stream.release(move stream)
-        let result = try stream.with_producer() { writer => writer.state() }
-        assert result is .Err(error) && error.message() == "with_producer: requires an available worker thread"
-    }
-}

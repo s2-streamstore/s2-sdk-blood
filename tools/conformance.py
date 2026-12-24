@@ -30,7 +30,9 @@ EXCLUDED = {
 
 
 def git(directory, *args):
-    return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
+    return subprocess.check_output(
+        ["git", "-C", directory, *args], encoding="utf-8"
+    ).strip()
 
 
 def requirements(spec):
@@ -113,27 +115,37 @@ def audit(output, vectors):
     return suites, list(skips.values()), tested
 
 
-def report(specs, output):
-    spec = (specs / "sdk/spec.md").read_text()
-    if not re.search(r"^\*\*Revision 1\b", spec, re.MULTILINE):
-        raise ValueError("only revision 1 is supported")
-    vectors = {
-        f.name: json.loads(f.read_text())["cases"]
-        for f in (specs / "sdk/vectors").glob("*.json")
-    }
-    suites, skips, tested = audit(output, vectors)
-    lite = "s2-lite live integration exercised" in output
+def tagged_rules(lite):
     tags = set()
     for path in (ROOT / "sdk").glob("*_tests.blood"):
         if path.name == "lite_tests.blood" and not lite:
             continue
-        for tag in re.findall(r"^\s*// spec: r1 (.*)$", path.read_text(), re.MULTILINE):
+        source = path.read_text(encoding="utf-8")
+        for tag in re.findall(r"^\s*// spec: r1 (.*)$", source, re.MULTILINE):
             tags.update(RULE.findall(tag.split(".")[0]))
-    rules = requirements(spec)
-    unknown = (tags | tested | GAPS.keys() | EXCLUDED.keys()) - set(rules)
+    return tags
+
+
+def coverage(rules, tags, tested, vectors):
+    # Skips do not establish coverage, but still have to name a current rule.
+    referenced = {case["rule"] for cases in vectors.values() for case in cases}
+    unknown = (tags | referenced | GAPS.keys() | EXCLUDED.keys()) - set(rules)
     if unknown:
         raise ValueError(f"unknown rule IDs {sorted(unknown)}")
-    missing = [r for r in rules if r not in tags | tested and r not in EXCLUDED]
+    return [r for r in rules if r not in tags | tested and r not in EXCLUDED]
+
+
+def report(specs, output):
+    spec = (specs / "sdk/spec.md").read_text(encoding="utf-8")
+    if not re.search(r"^\*\*Revision 1\b", spec, re.MULTILINE):
+        raise ValueError("only revision 1 is supported")
+    vectors = {
+        f.name: json.loads(f.read_text(encoding="utf-8"))["cases"]
+        for f in (specs / "sdk/vectors").glob("*.json")
+    }
+    suites, skips, tested = audit(output, vectors)
+    lite = "s2-lite live integration exercised" in output
+    missing = coverage(requirements(spec), tagged_rules(lite), tested, vectors)
     if Path(git(specs, "rev-parse", "--show-toplevel")).resolve() != specs:
         raise ValueError("S2_SPECS_DIR must point at the root of an s2-specs checkout")
     return {
@@ -195,7 +207,7 @@ def main():
         stdout=subprocess.PIPE,
         check=False,
         stderr=subprocess.STDOUT,
-        text=True,
+        encoding="utf-8",
     )
     if run.returncode or not re.search(
         r"^ok .*failed=0 skipped=0 refused=0$", run.stdout, re.MULTILINE
@@ -210,6 +222,8 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     try:
         main()
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
