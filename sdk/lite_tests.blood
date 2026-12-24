@@ -344,7 +344,7 @@ priv fn run_if_configured(configured: bool) -> bool
 
 test "live s2-lite management, unary operations and HTTP/2 sessions" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) }
+        http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) }
     {
         let configured = std.sys.Env.var("S2_ACCOUNT_ENDPOINT").is_some() && std.sys.Env.var("S2_ACCESS_TOKEN") == .Some("ignored")
         let ran = run_if_configured(configured) catch { error => {
@@ -352,7 +352,11 @@ test "live s2-lite management, unary operations and HTTP/2 sessions" {
             fail error
         } }
         assert ran == configured
-        if ran { std.sys.Stdio.write_out("s2-lite live integration exercised\n")? }
+        if ran {
+            assert http.ClientReactorCtrl.open_body_count() == 0
+            assert http.ClientReactorCtrl.reuses() > 0
+            std.sys.Stdio.write_out("s2-lite live integration exercised\n")?
+        }
     }
 }
 

@@ -1,0 +1,41 @@
+namespace s2.retry_tests
+
+priv fn settings(attempts: u64 = 3) -> s2.retry.ClientSettings {
+    s2.retry.ClientSettings { retry: .{ max_attempts: attempts, min_base_delay: 0.0, max_base_delay: 0.0 } }
+}
+
+// spec: r1 E2, E4b, T7b, T9
+test "unary error status survives a partial body without classifying its prefix" {
+    for timeout in [false, true] {
+        let failure: http.RequestError = if timeout { .Timeout { phase: .Idle } } else { .BodyRead { detail: "reset" } }
+        let config = http.ClientStubConfig { default_reply: .Some(.BodyErr {
+            status: 409, prefix: std.bytes.of_str(r#"{"code":"transaction_conflict","message":"busy"}"#), kind: move failure,
+        }) }
+        provide { http.Client.Stub(move config), std.sys.Clock.Live, std.sys.Random.Live } {
+            let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), settings())?
+            defer s2.S2Client.release(move client)
+            let result = try client.list_basins()
+            assert result is .Err(.ServerError(server)) && server.status == 409 && server.code.is_none() && server.message == "409"
+            assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+// spec: r1 E1, E4d, E7, T7b, T9
+test "unary success bodies that break remain retryable attempt failures" {
+    for timeout in [false, true] {
+        let failure: http.RequestError = if timeout { .Timeout { phase: .Idle } } else { .BodyRead { detail: "reset" } }
+        let config = http.ClientStubConfig { default_reply: .Some(.BodyErr {
+            status: 200, prefix: std.bytes.of_str(r#"{"basins":[],"has_more":false}"#), kind: move failure,
+        }) }
+        provide { http.Client.Stub(move config), std.sys.Clock.Live, std.sys.Random.Live } {
+            let client = s2.S2Client.new("test", s2.endpoints.Endpoints.defaults(), settings())?
+            defer s2.S2Client.release(move client)
+            let result = try client.list_basins()
+            let kind = if timeout { "TimeoutError" } else { "ConnectionLostError" }
+            assert result is .Err(error) && error.kind() == kind && error.has_no_side_effects() && error.is_retryable() &&
+                error.message().contains("3 attempts")
+            assert http.ClientStubCtrl.request_count() == 3 && http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}

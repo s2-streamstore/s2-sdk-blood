@@ -83,7 +83,7 @@ then reads the same record through an HTTP/2 session.
 namespace examples.quickstart
 
 pub fn main() fails { s2.errors.S2Error } {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    provide { http.Client.Host } {
         let client = s2.S2Client.from_env()?
         defer {
             client.close()
@@ -108,6 +108,12 @@ pub fn main() fails { s2.errors.S2Error } {
     }
 }
 ```
+
+`http.Client.Host` supplies Blood's task pool, DNS, system services, and
+a pooled HTTP client for unary calls. If the app already provides those
+services, add `http.Client.Live` in that scope. Both use HTTPS by default.
+The [Lite example](examples/quickstart.blood) explicitly enables loopback
+and plaintext HTTP for local development.
 
 ## Discover and provision resources
 
@@ -333,8 +339,11 @@ sessions. It runs when `S2_ACCOUNT_ENDPOINT` is set and `S2_ACCESS_TOKEN` is
   If the task pool runs the fork inline at startup, the scope fails before
   calling your code. A queued worker that first runs during scope exit drains
   accepted records on the joining thread.
-- Streaming opens an HTTP/2 connection per attempt rather than using a
-  client-owned pool.
+- The HTTP provider owns the unary connection pool. Streaming opens an
+  HTTP/2 connection per attempt.
+- Use a provider that returns response headers before reading the body,
+  such as `http.Client.Live` or `http.Client.Reactor`. A buffering provider
+  like `http.ClientFetch` can lose the HTTP status on a body timeout.
 - `client.close()` sets a shared shutdown flag. It rejects new operations but
   does not immediately interrupt blocked unary I/O or settle undriven sessions.
 - Use a unary HTTP layer that does not follow redirects, such as the one in the
