@@ -24,7 +24,10 @@ GAPS = {
     "T8": "Canceling the whole task can interrupt manual HTTP/2 I/O; pass a CancelSource to cancel a single wait.",
 }
 EXCLUDED = {
+    "A5d": "The s2s transport can send batches while earlier acknowledgments are pending.",
     "A6b": "Append sessions only use s2s.",
+    "A10": "The optional on_append timing callback is not exposed.",
+    "R11": "The optional on_read timing callback is not exposed.",
     "T11": "The optional retry callback is not exposed.",
 }
 
