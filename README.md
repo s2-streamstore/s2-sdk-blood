@@ -14,7 +14,7 @@
 
 Blood 0.0.19 SDK for [S2](https://s2.dev/). It covers management APIs, single-request appends and reads, and HTTP/2 streaming sessions under the `s2` namespace.
 
-The SDK follows [S2 SDK Specification, Revision 1 (Draft)](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md). See the [changelog](CHANGELOG.md) and [limitations](#limitations) before using it.
+This experimental SDK targets [Revision 1 (Draft) of the S2 SDK Specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md). See the [changelog](CHANGELOG.md) and [limitations](#limitations) before using it.
 
 For a full app built on this SDK, see [Afterimage](https://github.com/s2-streamstore/afterimage), a Blood pixel canvas that syncs two windows, rewinds history, and forks earlier frames into new streams.
 
