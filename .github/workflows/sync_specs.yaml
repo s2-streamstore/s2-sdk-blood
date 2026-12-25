@@ -6,8 +6,8 @@ permissions:
   pull-requests: write
 
 on:
-  repository_dispatch:
-    types: [s2-specs-update]
+  schedule:
+    - cron: "17 7 * * *"
   workflow_dispatch:
   push:
     branches:
@@ -61,7 +61,7 @@ jobs:
       # GITHUB_TOKEN can suppress pull_request events. Run CI on the PR branch
       # so GitHub reports the checks on the proposed commit.
       - name: Run CI on the update branch
-        if: steps.submodules.outputs['s2-specs--updated'] == 'true' && steps.pr.outputs.pull-request-number
+        if: steps.pr.outputs.pull-request-operation == 'created' || steps.pr.outputs.pull-request-operation == 'updated'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run ci.yml --ref specs/update-s2-specs
