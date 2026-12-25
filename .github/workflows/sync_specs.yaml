@@ -58,10 +58,17 @@ jobs:
 
             **Commit:** ${{ steps.submodules.outputs['s2-specs--latestCommitSha'] }}
 
-      # GITHUB_TOKEN can suppress pull_request events. Run CI on the PR branch
-      # so GitHub reports the checks on the proposed commit.
+      # GITHUB_TOKEN can suppress pull_request events. Check the PR head so
+      # the next sync retries a missed dispatch without repeating a build.
       - name: Run CI on the update branch
-        if: steps.pr.outputs.pull-request-operation == 'created' || steps.pr.outputs.pull-request-operation == 'updated'
+        if: steps.submodules.outputs['s2-specs--updated'] == 'true' && steps.pr.outputs.pull-request-number
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run ci.yml --ref specs/update-s2-specs
+          PR_BRANCH: ${{ steps.pr.outputs.pull-request-branch }}
+          PR_HEAD: ${{ steps.pr.outputs.pull-request-head-sha }}
+        run: |
+          runs=$(gh run list --workflow ci.yml --event workflow_dispatch \
+            --branch "$PR_BRANCH" --commit "$PR_HEAD" --limit 1 --json databaseId --jq length)
+          if [ "$runs" = 0 ]; then
+            gh workflow run ci.yml --ref "$PR_BRANCH"
+          fi
