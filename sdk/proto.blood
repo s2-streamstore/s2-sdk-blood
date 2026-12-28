@@ -135,16 +135,41 @@ pub fn encode_append_input(msg: AppendInput) -> Vec<u8> {
     w.finish()
 }
 
+// Writer.bytes omits empty byte fields, including empty header names.
+priv fn bytes_size(field: u32, bytes: [u8]) -> u64 {
+    if bytes.len == 0 { 0 } else { proto.size_ld(field, bytes.len) }
+}
+
+priv fn append_record_size(record: s2.records.AppendRecord) -> u64 {
+    let size = bytes_size(3, record.body())
+    if record.timestamp() is .Some(value) { size += proto.size_tag(1) + proto.size_varint(value) }
+    for header in record.headers() {
+        size += proto.size_ld(2, bytes_size(1, header.name) + bytes_size(2, header.value))
+    }
+    size
+}
+
 /// Encode directly from the validated records without building an owned AppendInput.
 pub fn encode_append_batch(batch: s2.records.AppendBatch) -> Vec<u8> {
-    let w = proto.Writer.new()
+    std.bytes.Bytes.into_vec(append_batch_bytes(batch, []))
+}
+
+/// Reserve space for a transport prefix and encode the protobuf in the same buffer.
+pub fn append_batch_bytes(batch: s2.records.AppendBatch, prefix: [u8]) -> std.bytes.Bytes {
+    let token = batch.fencing_token()
+    let size = prefix.len
+    if batch.match_seq_num() is .Some(seq) { size += proto.size_tag(2) + proto.size_varint(seq) }
+    if token is .Some(value) { size += proto.size_ld(3, value.len()) }
+    for record in batch.records() { size += proto.size_ld(1, append_record_size(record)) }
+
+    let w = proto.Writer.with_capacity(size)
+    w.raw(prefix)
     for record in batch.records() {
-        let at = w.begin_message(1)
+        w.write_message_header(1, append_record_size(record))
         write_append_record(mut w, record.timestamp(), record.headers(), record.body())
-        w.end_message(1, at)
     }
-    write_conditions(mut w, batch.match_seq_num(), batch.fencing_token())
-    w.finish()
+    write_conditions(mut w, batch.match_seq_num(), token)
+    w.finish_bytes()
 }
 
 priv fn write_conditions(mut w: proto.Writer, match_seq_num: Option<u64>, fencing_token: Option<str>) {

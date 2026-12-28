@@ -55,40 +55,61 @@ pub fn retry_after(headers: http.ClientHeaders) -> Option<u64> {
     s2.retry.parse_retry_after_ms(values)
 }
 
-pub fn decoded_body(response: http.ClientResponse, compression: s2.retry.Compression, context: s2.errors.Context) -> Vec<u8> fails { s2.errors.S2Error } {
-    let values = response.headers.get_all("content-encoding")
-    if values.len() == 0 { return response.body.clone() }
-    let value = values[0]
+// None means the original bytes are already the decoded representation.
+priv fn decompress_body(headers: http.ClientHeaders, body: [u8], compression: s2.retry.Compression, context: s2.errors.Context)
+    -> Option<Vec<u8>> fails { s2.errors.S2Error }
+{
+    let values = headers.get_all("content-encoding")
+    if values.is_empty() { return .None }
     if values.len() == 1 {
-        if std.text.eq_ignore_ascii_case(value, "identity") { return response.body.clone() }
+        let value = values[0]
+        if std.text.eq_ignore_ascii_case(value, "identity") { return .None }
         if std.text.eq_ignore_ascii_case(value, encoding(compression)) {
             match compression {
                 .None => (),
-                .Gzip => return std.compress.gzip.decompress(response.body, MAX_RESPONSE_BYTES) catch {
+                .Gzip => return .Some(std.compress.gzip.decompress(body, MAX_RESPONSE_BYTES) catch {
                     _ => fail protocol(context, "invalid or oversized gzip HTTP response")
-                },
-                .Zstd => return std.compress.zstd.decompress(response.body, MAX_RESPONSE_BYTES) catch {
+                }),
+                .Zstd => return .Some(std.compress.zstd.decompress(body, MAX_RESPONSE_BYTES) catch {
                     _ => fail protocol(context, "invalid or oversized zstd HTTP response")
-                },
+                }),
             }
         }
     }
     fail protocol(context, "unexpected HTTP content encoding")
 }
 
-pub fn response_error(response: http.ClientResponse, compression: s2.retry.Compression, context: s2.errors.Context) -> s2.errors.S2Error {
-    if (try decoded_body(response, compression, context)).ok() is .Some(body) {
-        return s2.errors.from_http_response(context, response.status, body)
+pub fn decoded_body(response: http.ClientResponse, compression: s2.retry.Compression, context: s2.errors.Context) -> Vec<u8> fails { s2.errors.S2Error } {
+    decompress_body(response.headers, response.body, compression, context)? ?? response.body.clone()
+}
+
+priv fn decode_response(move response: http.ClientResponse, compression: s2.retry.Compression, context: s2.errors.Context)
+    -> http.ClientResponse fails { s2.errors.S2Error }
+{
+    if decompress_body(response.headers, response.body, compression, context)? is .Some(decoded) {
+        response.body = move decoded
     }
-    s2.errors.from_http_response(context, response.status, "")
+    move response
+}
+
+priv fn status_error(status: u16, headers: http.ClientHeaders, body: [u8], compression: s2.retry.Compression, context: s2.errors.Context) -> s2.errors.S2Error {
+    match (try decompress_body(headers, body, compression, context)) {
+        .Ok(.None) => s2.errors.from_http_response(context, status, body),
+        .Ok(.Some(bytes)) => s2.errors.from_http_response(context, status, bytes),
+        // The HTTP status remains authoritative if the error body is unreadable.
+        .Err(_) => s2.errors.from_http_response(context, status, ""),
+    }
+}
+
+pub fn response_error(response: http.ClientResponse, compression: s2.retry.Compression, context: s2.errors.Context) -> s2.errors.S2Error {
+    status_error(response.status, response.headers, response.body, compression, context)
 }
 
 priv fn client_error(error: http.ClientError, compression: s2.retry.Compression, context: s2.errors.Context) -> s2.errors.S2Error {
     match error {
         .Response { status, headers, body, .. } => {
             if status >= 300 {
-                let response = http.ClientResponse { status, headers: headers.clone(), body: body.clone() }
-                response_error(response, compression, context)
+                status_error(status, headers, body, compression, context)
             } else { protocol(context, "invalid HTTP response") }
         },
         .Request { kind, .. } => match kind {
@@ -160,13 +181,17 @@ priv fn execute_once(req: http.ClientRequest, flag: std.sync.Shared<std.sync.Ato
             },
         }
         let http.ClientBodyChunk { data, done } = move chunk
-        defer std.crypto.Wipe.wipe_in_place(mut data)
         if data.len() > remaining {
             let seen = std.u64.saturating_add(bytes.len(), data.len())
+            std.crypto.Wipe.wipe_in_place(mut data)
             fail .Response { method: req.method, url: req.url.clone(), status, headers: move headers,
                 body: [], kind: .BodyTooLarge { seen, max: req.max_response_bytes } }
         }
-        bytes.push_bytes(data.view_of())
+        if bytes.is_empty() { bytes = move data }
+        else {
+            bytes.push_bytes(data)
+            std.crypto.Wipe.wipe_in_place(mut data)
+        }
         if done { break }
     }
     http.ClientResponse { method: req.method, url: req.url.clone(), status, headers: move headers, body: move bytes }
@@ -186,14 +211,21 @@ pub fn execute_with_context(config: s2.endpoints.ClientConfig, flag: std.sync.Sh
     -> (http.ClientResponse, s2.errors.Context) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
 {
     check_open(flag, context)?
+    execute_owned(config, flag, base.clone(), context, safety, absent_code, unbounded)?
+}
+
+/// Reuse a request across attempts. Only the attempt header changes after the first encode.
+pub fn execute_owned(config: s2.endpoints.ClientConfig, flag: std.sync.Shared<std.sync.Atomic<bool>>, move req: http.ClientRequest,
+    context: s2.errors.Context, safety: s2.retry.RetrySafety, absent_code: Option<str>, unbounded: bool = false)
+    -> (http.ClientResponse, s2.errors.Context) needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error }
+{
+    check_open(flag, context)?
     let settings = config.settings()
-    let base_req = base.clone()
-    encode_request(mut base_req, settings.compression)?
+    encode_request(mut req, settings.compression)?
     let ctx = context.clone()
     let uncertain = false
     loop {
         if interrupted(flag) { fail s2.errors.S2Error.AbortedError { context: ctx.clone() } }
-        let req = base_req.clone()
         let n = ctx.attempts
         req.headers.set("s2-attempt", "$n") catch { _ => fail protocol(ctx, "invalid attempt header") }
         let outcome = try execute_once(req, flag)
@@ -201,13 +233,10 @@ pub fn execute_with_context(config: s2.endpoints.ClientConfig, flag: std.sync.Sh
             fail s2.errors.S2Error.AbortedError { context: ctx.clone() }
         }
         let after: Option<u64> = .None
-        let error = match outcome {
+        let error = match move outcome {
             .Ok(response) => {
                 if response.is_ok() {
-                    let decoded = decoded_body(response, settings.compression, ctx)?
-                    let result = response.clone()
-                    result.body = move decoded
-                    return (move result, move ctx)
+                    return (decode_response(move response, settings.compression, ctx)?, move ctx)
                 }
                 after = retry_after(response.headers)
                 response_error(response, settings.compression, ctx)

@@ -158,8 +158,7 @@ pub fn SessionWire.open(mut w: SessionWire, method: http.Method, query: Option<s
 }
 
 pub fn SessionWire.send(mut w: SessionWire, batch: s2.records.AppendBatch) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { s2.errors.S2Error } {
-    let payload = s2.proto.encode_append_batch(batch)
-    let frame = s2.s2s.encode(payload, w.config.settings().compression, false)?
+    let frame = s2.s2s.encode_append(batch, w.config.settings().compression)?
     w.send_bytes(frame, false)?
 }
 
@@ -189,8 +188,8 @@ priv fn SessionWire.decode_pending(mut w: SessionWire) -> SessionEvent {
         if w.decoder.ending() is .Some(end) { return .End(move end) }
         if w.eof { return .End(w.decoder.finish()) }
     } else if w.eof && w.status != 0 {
-        let response = http.ClientResponse { status: w.status, headers: w.headers.clone(), body: w.pending.clone() }
-        return .Failure { error: response_error(response, w.config.settings().compression, w.context), retry_after_ms: retry_after(w.headers) }
+        let error = status_error(w.status, w.headers, w.pending, w.config.settings().compression, w.context)
+        return .Failure { error: move error, retry_after_ms: retry_after(w.headers) }
     }
     .Pending
 }

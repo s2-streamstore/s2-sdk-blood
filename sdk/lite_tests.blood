@@ -170,7 +170,7 @@ priv fn exercise()
     require(http.ClientReactorCtrl.dials() == dials && http.ClientReactorCtrl.reuses() == reuses + 1,
         "changing the token did not reuse the connection")?
 
-    let fence = s2.records.fence("lite-fence", .None)?
+    let fence = s2.records.fence("lite-fence")?
     let fenced = stream.append(s2.records.AppendBatch.new([move fence], .Some(0), .None)?)?
     require(fenced.end is .Some(end) && end.seq_num == 1, "fence ack")?
     let wrong_seq = try stream.append(batch("unary", 0)?)

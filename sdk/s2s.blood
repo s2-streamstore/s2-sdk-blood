@@ -19,10 +19,12 @@ priv fn frame(payload: [u8], flags: u8) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv fn check_length(length: u64) fails { s2.errors.S2Error } {
+    if length > MAX_PAYLOAD_BYTES { fail s2.errors.validation("encode s2s frame", "payload exceeds the framing limit") }
+}
+
 pub fn encode(payload: [u8], compression: s2.retry.Compression, reconnect_advised: bool) -> Vec<u8> fails { s2.errors.S2Error } {
-    if payload.len > MAX_PAYLOAD_BYTES {
-        fail s2.errors.validation("encode s2s frame", "payload exceeds the framing limit")
-    }
+    check_length(payload.len)?
     let flags: u8 = if reconnect_advised { 16 } else { 0 }
     if payload.len >= MIN_COMPRESS_BYTES {
         match compression {
@@ -38,6 +40,18 @@ pub fn encode(payload: [u8], compression: s2.retry.Compression, reconnect_advise
         }
     }
     frame(payload, flags)
+}
+
+/// Write the frame header in place unless compression requires a separate payload.
+pub fn encode_append(batch: s2.records.AppendBatch, compression: s2.retry.Compression) -> Vec<u8> fails { s2.errors.S2Error } {
+    let out = s2.proto.append_batch_bytes(batch, [0u8; 4])
+    let length = out.len() - 4
+    if !(compression is .None) && length >= MIN_COMPRESS_BYTES {
+        return encode(out.view_range(4, out.len()), compression, false)?
+    }
+    check_length(length)?
+    out.put_u24_be(0, (length + 1).to_u32())
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv enum Phase {
