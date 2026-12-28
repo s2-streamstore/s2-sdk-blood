@@ -43,6 +43,34 @@ priv fn ack(start: u64, end: u64) -> s2.proto.AppendAck {
         end: .Some(tail), tail: .Some(tail) }
 }
 
+// The producer owns its input. Admission must not duplicate its body or headers.
+@budget(max_buffer_copies: 0)
+priv fn submit_owned(mut p: s2.producer.Producer, move record: s2.records.AppendRecord) -> u64 {
+    p.submit(move record, 0.0)
+}
+
+// spec: r1 A4a, A5a
+test "a record that overflows a batch stays intact under backpressure" {
+    let p = s2.producer.Producer.new(.{ max_batch_bytes: 24, linger: 1.0, match_seq_num: .Some(0) },
+        .{ max_unacked_batches: 1 }, .{ operation: "producer" })?
+    let first = submit_owned(mut p, s2.records.AppendRecord.new(b"12345678".to_vec())?)
+    let second = submit_owned(mut p, s2.records.AppendRecord.new(b"second".to_vec(),
+        [.{ name: b"key".to_vec(), value: b"value".to_vec() }], .Some(7))?)
+    assert p.submission(first) is .Accepted && p.submission(second) is .Waiting
+    assert p.next_action(0.0) is .Some(.Open { .. })
+    p.establish(0.0)
+    assert p.next_action(0.0) is .Some(.Send(batch)) && batch.records().len == 1
+    p.ack(ack(0, 1), false, 0.1)
+    assert p.submission(second) is .Accepted
+    let .Some(.Send(batch)) = p.next_action(0.1) else { fail std.NotFound {} }
+    assert batch.match_seq_num() == .Some(1) && batch.metered_bytes() == 24
+    let sent = batch.records()[0]
+    assert std.bytes.eq(sent.body(), "second") && sent.timestamp() == .Some(7)
+    assert std.bytes.eq(sent.headers()[0].name, "key") && std.bytes.eq(sent.headers()[0].value, "value")
+    p.ack(ack(1, 2), false, 0.2)
+    assert p.outcome(second) is .Some(.Ok(result)) && result.seq_num == 1
+}
+
 // spec: r1 A4a, T6b. A collected cancellation leaves a gap in the ticket sequence.
 test "append retry skips collected tickets and preserves FIFO and flush boundaries" {
     let context = s2.errors.Context { operation: "append" }

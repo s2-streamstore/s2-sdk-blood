@@ -119,7 +119,7 @@ pub struct ReadSession {
     priv idle_since: Option<f64> = .None,
     priv fetched: bool = false,
     priv sent_wait: Option<u64> = .None,
-    priv actions: Vec<Action> = [],
+    priv actions: std.VecDeque<Action> = std.VecDeque.new(),
 }
 
 pub fn ReadSession.new(query: Query, config: Config, context: s2.errors.Context) -> ReadSession fails { s2.errors.S2Error } {
@@ -141,7 +141,7 @@ pub fn ReadSession.is_caught_up(s: ReadSession) -> bool { s.state.is_caught_up }
 pub fn ReadSession.is_open(s: ReadSession) -> bool { s.state.is_open }
 
 priv fn ReadSession.end_attempt(mut s: ReadSession) {
-    if !(s.phase is .Idle) { s.actions.push(.Reset(s.request)) }
+    if !(s.phase is .Idle) { s.actions.push_back(.Reset(s.request)) }
     s.phase = .Idle
     s.read_issued = false
     s.deadline = .None
@@ -185,7 +185,7 @@ pub fn ReadSession.start_pull(mut s: ReadSession, pull: Pull) -> bool {
 pub fn ReadSession.cancel_pull(mut s: ReadSession) -> bool {
     if s.pull.is_none() { return false }
     s.pull = .None
-    if s.read_issued { s.actions.push(.PauseRead(s.request)) }
+    if s.read_issued { s.actions.push_back(.PauseRead(s.request)) }
     s.read_issued = false
     true
 }
@@ -214,7 +214,8 @@ priv fn ReadSession.settle(mut s: ReadSession) {
     } else if s.batch.take() is .Some(batch) {
         let size = batch.records.len()
         let last = if pull.view is .Records { s.delivered } else { size - 1 }
-        let next = batch.records[last].position.seq_num + 1
+        let position = batch.records[last].position
+        let next = position.seq_num + 1
         let delivery = s.state
         if batch.tail.is_some() { delivery.last_observed_tail = batch.tail }
         delivery.next_seq_num = .Some(next)
@@ -224,7 +225,13 @@ priv fn ReadSession.settle(mut s: ReadSession) {
             batch.records.drop_front(s.delivered)
             s.yield_item(.Batch(move batch))
         } else {
-            s.yield_item(.Record(batch.records[last].clone()))
+            // Only the unread suffix can be delivered as a batch. Transfer
+            // this record's buffers without copying or shifting that suffix.
+            s.yield_item(.Record(.{
+                position,
+                body: std.mem.take(mut batch.records[last].body),
+                headers: std.mem.take(mut batch.records[last].headers),
+            }))
             if last + 1 < size {
                 s.delivered += 1
                 s.batch = .Some(move batch)
@@ -245,7 +252,7 @@ priv fn ReadSession.remaining_wait(s: ReadSession, now: f64) -> Option<u64> {
 pub fn ReadSession.has_pending_actions(s: ReadSession) -> bool { !s.actions.is_empty() }
 
 pub fn ReadSession.next_action(mut s: ReadSession, now: f64) -> Option<Action> {
-    if s.has_pending_actions() { return try s.actions.remove(0) }
+    if s.actions.pop_front() is .Some(action) { return .Some(move action) }
     if !s.state.is_open || s.pull.is_none() { return .None }
     if s.phase is .Idle {
         if now < s.next_open { return .None }
@@ -353,7 +360,7 @@ pub fn ReadSession.receive(mut s: ReadSession, request: u64, move batch: s2.prot
         s.batch = .Some(move batch)
         s.exhausted = s.remaining.count == Option<u64>.Some(0) || s.remaining.bytes == Option<u64>.Some(0)
     }
-    if advised { s.actions.push(.Retire(s.request)) }
+    if advised { s.actions.push_back(.Retire(s.request)) }
     if s.exhausted { s.end_attempt() }
     else if advised && (s.advice_at.is_none() || now - (s.advice_at ?? now) >= 60.0) {
         s.advice_at = .Some(now)
@@ -370,7 +377,7 @@ pub fn ReadSession.attempt_error(mut s: ReadSession, request: u64, error: s2.err
     let retirement = error.retirement()
     if retirement.is_some() {
         s.fresh = true
-        s.actions.push(.Retire(request))
+        s.actions.push_back(.Retire(request))
     }
     if retirement is .Some(.Draining) && s.progress {
         s.attempt = 1

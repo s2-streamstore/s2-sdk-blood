@@ -215,6 +215,13 @@ test "read options omit tail zero and reject invalid stops" {
     }
 }
 
+// Only the first record moves out of the decoded batch. Keep the remaining
+// records available for the next pull without copying any payload buffers.
+@budget(max_buffer_copies: 0)
+priv fn receive_owned(mut session: s2.read_session.ReadSession, move batch: s2.proto.ReadBatch) -> bool {
+    session.receive(1, move batch, false, 1.0)
+}
+
 // spec: r1 R6a, R8, R9a
 test "batch view delivers buffered records and ignores heartbeats" {
     let query = s2.read_session.Query { start: s2.numbers.ReadStart {}, stop: s2.numbers.ReadStop { count: .Some(2) } }
@@ -231,16 +238,21 @@ test "batch view delivers buffered records and ignores heartbeats" {
     assert s.next_action(1.0) is .Some(.Read(1))
     let batch = s2.proto.ReadBatch {
         records: [
-            s2.records.SequencedRecord { position: s2.StreamPosition { seq_num: 0, timestamp: 1 }, body: [], headers: [] },
-            s2.records.SequencedRecord { position: s2.StreamPosition { seq_num: 1, timestamp: 2 }, body: [], headers: [] },
+            .{ position: .{ seq_num: 0, timestamp: 1 }, body: Vec.filled<u8>(4096, 7),
+                headers: [.{ name: b"key".to_vec(), value: b"value".to_vec() }] },
+            .{ position: .{ seq_num: 1, timestamp: 2 }, body: b"second".to_vec(), headers: [] },
         ],
         tail: .Some(s2.StreamPosition { seq_num: 2, timestamp: 2 }),
     }
-    assert s.receive(1, move batch, false, 1.0)
-    assert s.take_item() is .Some(.Record(record)) && record.position.seq_num == 0
+    assert receive_owned(mut s, move batch)
+    let .Some(.Record(record)) = s.take_item() else { fail std.NotFound {} }
+    assert record.position.seq_num == 0 && record.body.len() == 4096 && record.body[4095] == 7
+    assert std.bytes.eq(record.headers[0].value, "value")
     assert s.is_open() && !s.is_caught_up()
     assert s.start_pull(s2.read_session.Pull { view: .Batches })
-    assert s.take_item() is .Some(.Batch(batch)) && batch.records.len() == 1 && batch.records[0].position.seq_num == 1
+    let .Some(.Batch(rest)) = s.take_item() else { fail std.NotFound {} }
+    assert rest.records.len() == 1 && rest.records[0].position.seq_num == 1
+    assert std.bytes.eq(rest.records[0].body, "second")
     assert !s.is_open() && s.is_caught_up()
     assert s.next_action(1.0) is .Some(.Reset(1))
     assert s.next_action(1.0).is_none()

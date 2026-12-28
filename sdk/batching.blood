@@ -26,18 +26,31 @@ pub fn BatchAccumulator.clear(mut acc: BatchAccumulator) {
     acc.bytes = 0
 }
 
-pub fn BatchAccumulator.push(mut acc: BatchAccumulator, record: s2.records.AppendRecord) -> Push fails { s2.errors.S2Error } {
+priv fn BatchAccumulator.reserve(mut acc: BatchAccumulator, record: s2.records.AppendRecord) -> bool fails { s2.errors.S2Error } {
     acc.config.validate_record(record)?
     let bytes = record.metered_bytes()
-    if acc.count() == acc.config.max_batch_records || bytes > acc.config.max_batch_bytes - acc.bytes { return .Full }
+    if acc.count() == acc.config.max_batch_records || bytes > acc.config.max_batch_bytes - acc.bytes { return false }
     if acc.next_seq_num is .Some(seq) {
         if seq > std.u64.MAX - acc.count() - 1 {
             fail s2.errors.validation("batch record", "match_seq_num plus record count overflows")
         }
     }
-    acc.records.push(record.clone())
     acc.bytes += bytes
+    true
+}
+
+/// Copy the record into this batch if it fits. The caller keeps the original.
+pub fn BatchAccumulator.push(mut acc: BatchAccumulator, record: s2.records.AppendRecord) -> Push fails { s2.errors.S2Error } {
+    if !acc.reserve(record)? { return .Full }
+    acc.records.push(record.clone())
     .Added
+}
+
+/// Transfer a record into the batch. Return it unchanged if the batch is full.
+pub fn BatchAccumulator.push_owned(mut acc: BatchAccumulator, move record: s2.records.AppendRecord) -> Option<s2.records.AppendRecord> fails { s2.errors.S2Error } {
+    if !acc.reserve(record)? { return .Some(move record) }
+    acc.records.push(move record)
+    .None
 }
 
 pub fn BatchAccumulator.take(mut acc: BatchAccumulator) -> Option<s2.records.AppendBatch> fails { s2.errors.S2Error } {
@@ -100,6 +113,24 @@ pub fn Batcher.advance(mut batcher: Batcher, now: f64) fails { s2.errors.S2Error
     }
 }
 
+priv fn Batcher.add(mut batcher: Batcher, move record: s2.records.AppendRecord, now: f64) fails { s2.errors.S2Error } {
+    let overflow = batcher.accumulator.push_owned(move record) catch {
+        error => {
+            batcher.stop()
+            batcher.failure = .Some(error)
+            return
+        },
+    }
+    if overflow.is_some() {
+        batcher.emit()?
+        batcher.held = move overflow
+        return
+    }
+    if batcher.accumulator.count() == 1 && batcher.linger is .Some(linger) { batcher.deadline = .Some(now + linger) }
+    if batcher.accumulator.is_full() { batcher.emit()? }
+    else { batcher.advance(now)? }
+}
+
 pub fn Batcher.offer(mut batcher: Batcher, input: Input, now: f64) -> bool fails { s2.errors.S2Error } {
     batcher.advance(now)?
     if !batcher.wants_input() { return false }
@@ -112,25 +143,7 @@ pub fn Batcher.offer(mut batcher: Batcher, input: Input, now: f64) -> bool fails
             batcher.stop()
             batcher.failure = .Some(error.clone())
         },
-        .Record(record) => {
-            let first = batcher.accumulator.count() == 0
-            let added = try batcher.accumulator.push(record)
-            match added {
-                .Ok(.Full) => {
-                    batcher.emit()?
-                    batcher.held = .Some(record.clone())
-                },
-                .Ok(.Added) => {
-                    if first && batcher.linger is .Some(linger) { batcher.deadline = .Some(now + linger) }
-                    if batcher.accumulator.is_full() { batcher.emit()? }
-                    else { batcher.advance(now)? }
-                },
-                .Err(error) => {
-                    batcher.stop()
-                    batcher.failure = .Some(error.clone())
-                },
-            }
-        },
+        .Record(record) => batcher.add(record.clone(), now)?,
     }
     true
 }
@@ -139,7 +152,7 @@ pub fn Batcher.request(mut batcher: Batcher, now: f64) fails { s2.errors.S2Error
     batcher.paused = false
     if batcher.failure is .Some(error) { fail error.clone() }
     if batcher.ready.is_none() && batcher.held.take() is .Some(record) {
-        let _ = batcher.offer(.Record(record), now)?
+        batcher.add(move record, now)?
         if batcher.failure is .Some(error) { fail error.clone() }
     }
 }
