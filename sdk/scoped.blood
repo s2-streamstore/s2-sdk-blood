@@ -26,7 +26,7 @@ pub struct ScopedProducer {
 
 /// Run a callback with a background producer. Drains accepted records on exit; callback errors take precedence.
 @inline pub fn S2Stream.with_producer<T>(s: S2Stream, batching: s2.records.BatchingConfig = s2.records.BatchingConfig {},
-    config: Option<s2.append_session.Config> = .None, body: |ScopedProducer| -> T from { body } fails E)
+    config: Option<s2.append_session.Config> = .None, body: ScopedProducer -> T from { body } fails E)
     -> T needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error, E }
 {
@@ -240,7 +240,7 @@ pub struct ScopedAppendSession {
 
 /// Run a callback with a background append session. Drains accepted batches on exit; callback errors take precedence.
 @inline pub fn S2Stream.with_append_session<T>(s: S2Stream,
-    config: Option<s2.append_session.Config> = .None, body: |ScopedAppendSession| -> T from { body } fails E)
+    config: Option<s2.append_session.Config> = .None, body: ScopedAppendSession -> T from { body } fails E)
     -> T needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { s2.errors.S2Error, E }
 {

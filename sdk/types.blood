@@ -689,6 +689,7 @@ priv fn put_tag<T: std.Json>(mut out: [u8], mut at: u64, tag: str, value: T) {
     std.json.put(mut out, mut at, "}")
 }
 
+@derive(Copy)
 pub enum Change<T> { Unchanged, Reset, Set(T) }
 
 priv fn patch_field<T: std.Json>(mut body: str, key: str, change: Change<T>) {
@@ -713,6 +714,7 @@ pub fn TimestampingReconfiguration.json(config: TimestampingReconfiguration) -> 
     body
 }
 
+@derive(Copy)
 pub struct DeleteOnEmptyReconfiguration {
     pub min_age_secs: Change<u64> = .Unchanged,
 }
