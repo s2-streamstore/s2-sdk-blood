@@ -7,9 +7,8 @@ priv fn produce(stream: s2.S2Stream)
     stream.with_producer() { producer =>
         let first = producer.submit(s2.records.AppendRecord.new(b"one".to_vec())?)?
         let second = producer.submit(s2.records.AppendRecord.new(b"two".to_vec())?)?
-        producer.flush()?
-        let a = producer.wait(first)?
-        let b = producer.wait(second)?
+        let shared: view s2.ScopedProducer = producer
+        let (a, b) = all { shared.wait(first)?, shared.wait(second)? }
         let _ = producer.forget(first)
         let _ = producer.forget(second)
         if a.seq_num != 0 || b.seq_num != 1 {

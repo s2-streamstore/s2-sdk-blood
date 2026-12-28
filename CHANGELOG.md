@@ -2,9 +2,22 @@
 
 ## Unreleased
 
+## [0.4.0](https://github.com/s2-streamstore/s2-sdk-blood/releases/tag/v0.4.0) (2026-12-28)
+
+### Upgrading from 0.3.0
+
+Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), set `toolchain: "0.0.26"` in your package or workspace, and update the `s2` tag to `v0.4.0`. Run `blood pkg update` and `blood check`. Keep the three grants shown in [the starter](starter/package.blood).
+
+Blood 0.0.26 requires packages to declare every dependency they use directly. The SDK now declares `tls` for streaming connections. No new app permissions are required.
+
 ### Added
 
 - `with_access_token()` on clients, basins, and streams. The new handle uses its own token and shares the original client's settings and shutdown state.
+- `BatchAccumulator.push_owned()` takes ownership of a record and returns it unchanged if the batch is full. Use `push()` to keep the original.
+
+### Changed
+
+- The producer moves records into batches, and `next_record()` moves bodies and headers out of buffered batches. The streaming decoder reuses the payload buffer for uncompressed frames.
 
 ## [0.3.0](https://github.com/s2-streamstore/s2-sdk-blood/releases/tag/v0.3.0) (2026-12-24)
 

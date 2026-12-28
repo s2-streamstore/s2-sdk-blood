@@ -12,7 +12,7 @@
 
 </div>
 
-Blood 0.0.19 SDK for [S2](https://s2.dev/). It covers management APIs, single-request appends and reads, and HTTP/2 streaming sessions under the `s2` namespace.
+Blood 0.0.26 SDK for [S2](https://s2.dev/). It covers management APIs, single-request appends and reads, and HTTP/2 streaming sessions under the `s2` namespace.
 
 This experimental SDK targets [Revision 1 (Draft) of the S2 SDK Specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md). See the [changelog](CHANGELOG.md) and [limitations](#limitations) before using it.
 
@@ -20,7 +20,7 @@ For a full app built on this SDK, see [Afterimage](https://github.com/s2-streams
 
 ## Quick start
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and start [S2 Lite](https://github.com/s2-streamstore/s2#quickstart) locally:
+Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and start [S2 Lite](https://github.com/s2-streamstore/s2#quickstart) locally:
 
 ```sh
 s2 lite --bind-address 127.0.0.1 --port 8080
@@ -45,7 +45,7 @@ blood run
 
 It creates a temporary basin and stream, appends a record, reads it back, prints `Read hello at sequence number 0`, and cleans up.
 
-See the upgrade notes if you're coming from [v0.2.0](CHANGELOG.md#breaking-changes-upgrading-from-020) or [v0.1.0](CHANGELOG.md#upgrading-from-010).
+See the upgrade notes if you're coming from [v0.3.0](CHANGELOG.md#upgrading-from-030), [v0.2.0](CHANGELOG.md#breaking-changes-upgrading-from-020), or [v0.1.0](CHANGELOG.md#upgrading-from-010).
 
 ## Installation
 
@@ -145,7 +145,7 @@ let ack = stream.with_append_session() { writer =>
 
 - `submit()` waits when the write buffer is full. Check tickets in any order with `wait()` or `try_wait()`, and call `forget()` on settled tickets in long-lived sessions so old results aren't kept in memory.
 - Exiting the callback drains accepted writes (if the callback fails, its error takes precedence over a drain error). Use `flush()`, `close()`, or `abort()` for explicit control.
-- To share a writer across concurrent tasks, pass `s2.ScopedProducer` or `s2.ScopedAppendSession` to a named function (Blood 0.0.19 doesn't allow `fork` or `all` inside inline closures). Canceling a child task only cancels its own waits with `AbortedError`, without aborting the shared writer.
+- To share a writer across tasks inside the callback, bind a local `view` before using `all` or `fork` (see [the streaming example](examples/streaming.blood)). Canceling a child task only cancels its own waits with `AbortedError`. The writer stays open for other tasks.
 
 If you want manual control without a background worker, use `stream.producer()` or `stream.append_session()`. They advance during `drive()`, `wait()`, `flush()`, `close()`, and backpressured `submit()` calls. Always call `close()` before releasing the handle so queued writes are drained:
 
@@ -265,7 +265,7 @@ Run `python3 tools/conformance.py` (or `--json`) for an uncached conformance rep
 
 ## Limitations
 
-- Blood 0.0.19 is pre-alpha and its TLS and cryptography are unaudited. Do not use it in production.
+- Blood 0.0.26 is pre-alpha and its TLS and cryptography are unaudited. Do not use it in production.
 - Single-request calls share the HTTP client's connection pool; streaming opens a new HTTP/2 connection per attempt.
 - Use an HTTP provider that returns headers before reading the body (such as `http.Client.Live` or `http.Client.Reactor`) and does not follow redirects. Buffering providers like `http.ClientFetch` can drop the HTTP status if a body read times out.
 - `client.close()` rejects new operations and closes idle session sockets, though in-flight DNS lookups, connects, and active I/O may finish first.
