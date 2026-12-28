@@ -87,6 +87,52 @@ test "frame encoder writes prefixes and only compresses large payloads" {
     assert (try s2.s2s.encode(too_large.view_of(), .None, false)).is_err()
 }
 
+// A complete raw frame only needs storage for the returned message's payload.
+@budget(max_heap_allocs: 1, max_buffer_copies: 0)
+priv fn decode_raw(mut decoder: s2.s2s.Decoder, input: [u8]) -> Option<s2.s2s.Message> {
+    let offset: u64 = 0
+    decoder.next(input, mut offset)
+}
+
+// spec: r1 C6
+test "raw frames transfer their payload and stop at the next length prefix" {
+    let decoder = s2.s2s.Decoder.new(.{ operation: "read" }, .None)
+    let wire = s2.s2s.encode(Vec.filled<u8>(262144, 7), .None, false)?
+    let .Some(message) = decode_raw(mut decoder, wire) else { fail std.NotFound {} }
+    assert std.bytes.eq(message.payload, wire[4..])
+
+    // Empty, reconnect advised, invalid length, then a frame that must be ignored.
+    let frames = [0u8, 0, 1, 0, 0, 0, 3, 16, 17, 18, 0, 0, 0, 0, 0, 1, 0]
+    for split in 0..=13 {
+        let d = s2.s2s.Decoder.new(.{ operation: "read" }, .None)
+        let offset: u64 = 0
+        let seen: u64 = 0
+        for limit in [split, 17u64] {
+            while d.next(frames[..limit], mut offset) is .Some(m) {
+                if seen == 0 { assert offset == 4 && m.payload.is_empty() && !m.reconnect_advised }
+                else { assert offset == 10 && std.bytes.eq(m.payload, [17u8, 18]) && m.reconnect_advised }
+                seen += 1
+            }
+            assert offset == std.num.min(limit, 13)
+        }
+        assert seen == 2 && d.ending() is .Some(.Error(.ProtocolError))
+        assert d.finish() is .Error(.ProtocolError)
+        assert d.next(frames, mut offset).is_none() && offset == 13
+    }
+}
+
+// spec: r1 C6
+test "finishing a partial length, flags or payload reports truncation" {
+    let wire = s2.s2s.encode([1u8, 2], .None, false)?
+    for split in 1..wire.len() {
+        let decoder = s2.s2s.Decoder.new(.{ operation: "read" }, .None)
+        assert decoder.push(wire[..split]).is_empty() && decoder.ending().is_none()
+        assert decoder.finish() is .Error(.ConnectionLostError)
+        assert decoder.push(wire[split..]).is_empty()
+        assert decoder.finish() is .Error(.ConnectionLostError)
+    }
+}
+
 // spec: r1 C6
 test "incompressible payload at the limit falls back to an uncompressed frame" {
     let payload = std.rand.stream_bytes(42, s2.s2s.MAX_PAYLOAD_BYTES)
