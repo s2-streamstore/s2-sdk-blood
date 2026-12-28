@@ -343,11 +343,7 @@ pub fn S2Client.set_default_location(c: S2Client, name: str) -> s2.types.Locatio
     c.call_json<s2.types.LocationInfo>(c.route(), .Put, "/locations/default", context("set_default_location", false), .Some(std.json.encode(name)))?
 }
 
-// A named array can supply the default view on Blood 0.0.19. A literal []
-// at a [str] parameter fails to compile when the caller omits the argument.
-priv const NO_TOKEN_IDS: [str; 0] = []
-
-pub fn S2Client.account_metrics(c: S2Client, set: s2.types.AccountMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}, token_ids: [str] = NO_TOKEN_IDS) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
+pub fn S2Client.account_metrics(c: S2Client, set: s2.types.AccountMetricSet, options: s2.types.MetricsOptions = s2.types.MetricsOptions {}, token_ids: [str] = []) -> s2.types.MetricSetResponse needs { http.Client, std.sys.Clock, std.sys.Random } fails { s2.errors.S2Error } {
     let path = metrics_path("/metrics", set.wire(), options)?
     for id in token_ids { param(mut path, "token_id", id) }
     c.call_json<s2.types.MetricSetResponse>(c.route(), .Get, path, context("account_metrics", true))?

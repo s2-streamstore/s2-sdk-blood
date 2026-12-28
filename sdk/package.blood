@@ -1,5 +1,9 @@
 Package {
     name: "s2"
-    version: "0.3.0"
-    deps: [Dep { name: "proto", source: .Blood }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    version: "0.4.0"
+    deps: [
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
 }
