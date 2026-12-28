@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.4.1](https://github.com/s2-streamstore/s2-sdk-blood/releases/tag/v0.4.1) (2026-12-28)
+
 ### Changed
 
 - Single-request calls reuse the encoded request across retries and keep the original response buffer when the server sends an uncompressed body.
