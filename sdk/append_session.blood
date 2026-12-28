@@ -61,7 +61,7 @@ pub struct AppendSession {
     priv deadline: Option<f64> = .None,
     priv idle_since: Option<f64> = .None,
     priv advised_at: Option<f64> = .None,
-    priv actions: Vec<Action> = [],
+    priv actions: std.VecDeque<Action> = std.VecDeque.new(),
 }
 
 pub fn AppendSession.new(config: Config, context: s2.errors.Context) -> AppendSession fails { s2.errors.S2Error } {
@@ -159,7 +159,7 @@ pub fn AppendSession.cancel_submit(mut s: AppendSession, id: u64, now: f64) -> b
 }
 
 priv fn AppendSession.end_attempt(mut s: AppendSession) {
-    if s.active { s.actions.push(.Reset) }
+    if s.active { s.actions.push_back(.Reset) }
     s.next_send = s.oldest
     s.active = false
     s.connected = false
@@ -249,7 +249,7 @@ pub fn AppendSession.attempt_error(mut s: AppendSession, error: s2.errors.S2Erro
     let sent = s.has_sent()
     let retirement = error.retirement()
     if retirement.is_some() {
-        s.actions.push(.Retire)
+        s.actions.push_back(.Retire)
         s.fresh = true
     }
     let idle_end = !sent && !(error is .ProtocolError { .. } | .TimeoutError { .. })
@@ -307,12 +307,12 @@ pub fn AppendSession.ack(mut s: AppendSession, ack: s2.proto.AppendAck, reconnec
     let validation = try s2.acks.validate_session(ack, expected, s.state.last_ack, s.context)
     if validation is .Err(error) { s.fail_session(error); return }
     if reconnect_advised {
-        s.actions.push(.Retire)
+        s.actions.push_back(.Retire)
         s.fresh = true
         if !s.advised && now >= (s.advised_at ?? -60.0) + 60.0 {
             s.advised_at = .Some(now)
             s.advised = true
-            s.actions.push(.HalfClose)
+            s.actions.push_back(.HalfClose)
         }
     }
     let .Some(entry) = s.entries.get_view(id) else { return }
@@ -360,7 +360,7 @@ pub fn AppendSession.wake_at(s: AppendSession) -> Option<f64> {
 }
 
 pub fn AppendSession.next_action(mut s: AppendSession, now: f64) -> Option<Action> {
-    if !s.actions.is_empty() { return try s.actions.remove(0) }
+    if s.actions.pop_front() is .Some(action) { return .Some(move action) }
     if s.closed().is_some() { return .None }
     if !s.active && s.state.unacked_batches > 0 && now >= s.next_open {
         s.active = true

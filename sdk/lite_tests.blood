@@ -422,12 +422,6 @@ priv fn send_pair(writer: s2.ScopedAppendSession, name: str) -> u64
     writer.submit(move input)?
 }
 
-priv fn submit_concurrently(writer: s2.ScopedAppendSession) -> (u64, u64)
-    needs { std.tasks.Tasks, std.sys.Clock } fails { s2.errors.S2Error }
-{
-    all { send_pair(writer, "left")?, send_pair(writer, "right")? }
-}
-
 // spec: r1 C11, A3, A3a, A4a, A6, A7, A8a
 priv fn scoped_batches(stream: s2.S2Stream)
     needs { std.tasks.Tasks, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
@@ -444,7 +438,8 @@ priv fn scoped_batches(stream: s2.S2Stream)
         require(writer.try_wait(ticket)? is .Some(ack) && ack.start is .Some(p) && p.seq_num == start, "wrong first batch position")?
         // Both tasks share a writer. The accepted ticket order determines
         // their stream positions even when one submit has to wait for space.
-        let (a, b) = submit_concurrently(writer)?
+        let shared: view s2.ScopedAppendSession = writer
+        let (a, b) = all { send_pair(shared, "left")?, send_pair(shared, "right")? }
         require(a != b, "concurrent submissions shared a ticket")?
         let earlier = std.num.min(a, b)
         let later = std.num.max(a, b)

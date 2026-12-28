@@ -235,6 +235,7 @@ pub enum ReadBatchEvent { Batch(s2.proto.ReadBatch), Heartbeat(StreamPosition) }
 
 /// Result of a non-blocking read poll. Pending leaves the next event unread;
 /// Done means the session ended cleanly.
+@derive(Copy)
 pub enum ReadPoll<T> { Pending, Ready(T), Done }
 
 /// Return the read cursor and last seen tail without network I/O.

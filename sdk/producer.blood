@@ -112,7 +112,21 @@ priv fn Producer.emit(mut p: Producer, now: f64) fails { s2.errors.S2Error } {
     p.deadline = .None
 }
 
-priv fn Producer.accept(mut p: Producer, id: u64, record: s2.records.AppendRecord, now: f64) -> bool fails { s2.errors.S2Error } {
+priv fn try_batch(mut accumulator: s2.batching.BatchAccumulator, mut entries: Map<u64, RecordEntry>, id: u64) -> bool fails { s2.errors.S2Error } {
+    let accepted = false
+    let _ = entries.modify(id) { mut entry =>
+        if entry.record.take() is .Some(record) {
+            entry.record = accumulator.push_owned(move record)?
+            if entry.record.is_none() {
+                entry.submission = .Accepted
+                accepted = true
+            }
+        }
+    }?
+    accepted
+}
+
+priv fn Producer.accept(mut p: Producer, id: u64, now: f64) -> bool fails { s2.errors.S2Error } {
     if p.next_seq is .Some(seq) {
         if seq == std.u64.MAX { fail s2.errors.validation("submit record", "match_seq_num plus record count overflows") }
     }
@@ -120,13 +134,12 @@ priv fn Producer.accept(mut p: Producer, id: u64, record: s2.records.AppendRecor
         p.emit(now)?
         if p.session.state().unacked_batches == p.batch_capacity { return false }
     }
-    if p.accumulator.push(record)? is .Full {
+    if !try_batch(mut p.accumulator, mut p.entries, id)? {
         p.emit(now)?
         if p.session.state().unacked_batches == p.batch_capacity { return false }
-        let _ = p.accumulator.push(record)?
+        if !try_batch(mut p.accumulator, mut p.entries, id)? { return false }
     }
     if p.next_seq is .Some(seq) { p.next_seq = .Some(seq + 1) }
-    let _ = p.entries.modify(id, |mut entry| { entry.submission = .Accepted; entry.record = .None })
     p.lingering.push(id)
     if p.lingering.len() == 1 { p.deadline = .Some(now + p.config.linger) }
     if p.accumulator.is_full() || p.config.linger == 0.0 { p.emit(now)? }
@@ -141,8 +154,7 @@ priv fn Producer.pump(mut p: Producer, now: f64, caller: Option<u64> = .None) {
         if entry.caller_admits && caller != .Some(id) { break }
         let state = p.state()
         if state.unacked_batches == p.batch_capacity || record.metered_bytes() > p.capacity - state.unacked_bytes { break }
-        let pending = record.clone()
-        match (try p.accept(id, pending, now)) {
+        match (try p.accept(id, now)) {
             .Ok(true) => (),
             .Ok(false) => break,
             .Err(error) => {

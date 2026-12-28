@@ -9,7 +9,7 @@ priv struct Pages<T> {
 }
 
 priv fn Pages.accept<T>(mut p: Pages<T>, move items: Vec<T>, more: bool, ctx: s2.errors.Context,
-    key: |T| -> str) fails { s2.errors.S2Error }
+    key: T -> str) fails { s2.errors.S2Error }
 {
     // The single-page method already rejects an empty page with has_more.
     if items.is_empty() { return }

@@ -9,15 +9,15 @@ runs:
         sudo apt-get update
         sudo apt-get install -y clang lld
 
-    - name: Install Blood 0.0.19
+    - name: Install Blood 0.0.26
       shell: bash
       run: |
-        archive=blood-0.0.19-linux-x86_64.tar.gz
+        archive=blood-0.0.26-linux-x86_64.tar.gz
         install_dir="$RUNNER_TEMP/blood"
         mkdir -p "$install_dir"
         cd "$install_dir"
-        curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.19/$archive" -o "$archive"
-        echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  $archive" | sha256sum --check
+        curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.26/$archive" -o "$archive"
+        echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $archive" | sha256sum --check
         tar -xzf "$archive"
         ./blood --version
         echo "$install_dir" >> "$GITHUB_PATH"

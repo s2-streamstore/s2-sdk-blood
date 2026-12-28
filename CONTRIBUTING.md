@@ -4,7 +4,7 @@ Contributions are welcome when you need a fix or feature for your own use. For l
 
 ## Development
 
-Use Blood 0.0.19. See the README for [running tests](README.md#tests) and [running examples against S2 Lite](README.md#examples).
+Use Blood 0.0.26. See the README for [running tests](README.md#tests) and [running examples against S2 Lite](README.md#examples).
 
 The installable package lives in `sdk/`, and `examples/` consumes its public API (`blood lint` disables `unwired_export` because the examples don't call every public function). Keep the examples working as standalone consumers.
 
