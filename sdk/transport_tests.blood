@@ -1,0 +1,69 @@
+namespace s2.transport
+
+@budget(max_buffer_copies: 0)
+priv fn decode_identity(move response: http.ClientResponse) -> http.ClientResponse fails { s2.errors.S2Error } {
+    decode_response(move response, .Gzip, .{ operation: "read" })?
+}
+
+// spec: r1 C6, T9
+test "uncompressed unary responses keep their body and headers" {
+    for explicit in [false, true] {
+        let headers = http.ClientHeaders.new()
+        if explicit { headers.append("content-encoding", "Identity")? }
+        headers.append("x-marker", "retained")?
+        let response = decode_identity(.{ status: 200, headers: move headers, body: Vec.filled<u8>(262144, 9) })?
+        assert response.body.len() == 262144 && response.body[262143] == 9
+        assert response.headers.get("x-marker") == .Some("retained")
+    }
+}
+
+// spec: r1 C6, E2, T9
+test "unary encoding mismatches preserve error status and reject success bodies" {
+    let context = s2.errors.Context { operation: "read" }
+    for encoding in ["br", "gzip", "identity"] {
+        let headers = http.ClientHeaders.new()
+        headers.append("content-encoding", encoding)?
+        if encoding == "identity" { headers.append("content-encoding", "gzip")? }
+        let response = http.ClientResponse { status: 409, headers: move headers, body: b"invalid".to_vec() }
+        assert response_error(response, .Gzip, context) is .ServerError(error) && error.status == 409 && error.message == "409"
+        response.status = 200
+        assert (try decode_response(move response, .Gzip, context)) is .Err(.ProtocolError)
+    }
+}
+
+// spec: r1 C6, C10, T2b, T4
+test "compressed retries change only the attempt header and leave a borrowed request intact" {
+    let body = std.json.encode(std.text.repeat("ab", 2048))
+    let response = r#"{"code":"unavailable","message":"try later"}"#
+    for codec in [s2.retry.Compression.Gzip, .Zstd] {
+        let name = encoding(codec)
+        let headers = http.ClientHeaders.new()
+        headers.append("content-encoding", name)?
+        let wire = if codec is .Gzip { std.compress.gzip.compress(response) } else { std.compress.zstd.compress(response) }
+        let reply = http.StubReply.Ok { status: 503, headers: move headers, body: move wire }
+        provide { http.Client.Stub(.{ default_reply: .Some(move reply), chunk_size: 5 }), std.sys.Clock.Test, std.sys.Random.Live } {
+            let flag = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move flag)
+            let config = s2.endpoints.ClientConfig.with_settings("test", s2.endpoints.Endpoints.defaults(), .{ compression: codec })?
+            let req = http.ClientRequest.new(.Post, "https://test.example/path")
+            req.headers.append("s2-request-token", "same")?
+            req.body = .Json { data: body.clone() }
+            let result = try execute(config, flag, req, .{ operation: "create" }, .Repeatable, .None)
+            assert result is .Err(.ServerError(error)) && error.context.attempts == 3 && error.message == "try later"
+            assert req.body is .Json { data } && data == body
+            assert !req.headers.contains("content-encoding") && !req.headers.contains("s2-attempt")
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 3 && http.ClientStubCtrl.open_body_count() == 0
+            let .Bytes(first) = sent[0].body else { fail std.NotFound {} }
+            let plain = decompress_body(sent[0].headers, first, codec, .{ operation: "test" })?
+            assert plain is .Some(data) && std.bytes.eq(data, body)
+            for i in 0..sent.len() {
+                let attempt = sent[i]
+                assert attempt.headers.get_all("s2-attempt") == ["${i + 1}"]
+                assert attempt.headers.get_all("s2-request-token") == ["same"]
+                assert attempt.headers.get_all("content-encoding") == [name.clone()]
+                assert attempt.body is .Bytes(bytes) && std.bytes.eq(bytes, first)
+            }
+        }
+    }
+}

@@ -189,8 +189,8 @@ priv fn SessionWire.decode_pending(mut w: SessionWire) -> SessionEvent {
         if w.decoder.ending() is .Some(end) { return .End(move end) }
         if w.eof { return .End(w.decoder.finish()) }
     } else if w.eof && w.status != 0 {
-        let response = http.ClientResponse { status: w.status, headers: w.headers.clone(), body: w.pending.clone() }
-        return .Failure { error: response_error(response, w.config.settings().compression, w.context), retry_after_ms: retry_after(w.headers) }
+        let error = status_error(w.status, w.headers, w.pending, w.config.settings().compression, w.context)
+        return .Failure { error: move error, retry_after_ms: retry_after(w.headers) }
     }
     .Pending
 }
