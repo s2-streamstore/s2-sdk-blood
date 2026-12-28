@@ -60,12 +60,12 @@ priv fn command(name: str, move body: Vec<u8>, timestamp: Option<u64>) -> Append
     AppendRecord { body, headers: [Header { name: [], value: std.bytes.of_str(name) }], timestamp }
 }
 
-pub fn fence(token: str, timestamp: Option<u64>) -> AppendRecord fails { s2.errors.S2Error } {
+pub fn fence(token: str, timestamp: Option<u64> = .None) -> AppendRecord fails { s2.errors.S2Error } {
     validate_fencing_token(token, "construct fence record")?
     command("fence", std.bytes.of_str(token), timestamp)
 }
 
-pub fn trim(seq_num: u64, timestamp: Option<u64>) -> AppendRecord {
+pub fn trim(seq_num: u64, timestamp: Option<u64> = .None) -> AppendRecord {
     let body = std.bytes.Bytes.new()
     body.push_u64_be(seq_num)
     command("trim", std.bytes.Bytes.into_vec(move body), timestamp)

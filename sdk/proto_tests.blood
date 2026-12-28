@@ -65,3 +65,47 @@ test "validated append batches convert to wire messages and ack expectations" {
     let expected = s2.acks.BatchExpectation.from_batch(batch)
     assert expected.record_count == 1 && expected.match_seq_num == Option<u64>.Some(42)
 }
+
+// The frame prefix and protobuf payload share one allocation.
+@budget(max_heap_allocs: 1, max_buffer_copies: 0)
+priv fn raw_frame(batch: s2.records.AppendBatch) -> Vec<u8> fails { s2.errors.S2Error } {
+    s2.s2s.encode_append(batch, .None)?
+}
+
+// spec: r1 C6, D1, D2, D4
+test "framed appends match the standalone protobuf encoder at length boundaries" {
+    for size in [0u64, 1, 125, 126, 127, 128, 16380, 16383, 16384, 262144] {
+        let batch = s2.records.AppendBatch.new([
+            s2.records.AppendRecord.new([])?,
+            s2.records.AppendRecord.new(Vec.filled<u8>(size, 7))?,
+            s2.records.AppendRecord.new([], [
+                .{ name: [], value: [] },
+                .{ name: b"key".to_vec(), value: Vec.filled<u8>(size, 9) },
+            ], .Some(std.u64.MAX))?,
+            s2.records.fence("", .Some(0))?,
+            s2.records.trim(std.u64.MAX),
+        ], .Some(std.u64.MAX - 5), .Some(""))?
+        let expected = s2.proto.encode_append_input(s2.proto.AppendInput.from_batch(batch))
+        let wire = raw_frame(batch)?
+        assert std.bytes.load_u24_be(wire, 0).to_u64() == expected.len() + 1 && wire[3] == 0
+        assert std.bytes.eq(wire[4..], expected)
+        assert std.bytes.eq(s2.proto.encode_append_batch(batch), expected)
+    }
+}
+
+// spec: r1 C6
+test "append compression threshold counts protobuf bytes and excludes the frame prefix" {
+    // The outer message and body fields each use a tag and a two-byte length.
+    for size in [1017u64, 1018] {
+        let batch = s2.records.AppendBatch.new([s2.records.AppendRecord.new(Vec.filled<u8>(size, 1))?])?
+        let payload = s2.proto.encode_append_batch(batch)
+        assert payload.len() == size + 6
+        for (codec, flag) in [(s2.retry.Compression.Gzip, 64u8), (.Zstd, 32u8)] {
+            let wire = s2.s2s.encode_append(batch, codec)?
+            assert wire[3] == (if payload.len() < s2.s2s.MIN_COMPRESS_BYTES { 0 } else { flag })
+            let decoder = s2.s2s.Decoder.new(.{ operation: "append" }, codec)
+            let messages = decoder.push(wire)
+            assert messages.len() == 1 && std.bytes.eq(messages[0].payload, payload)
+        }
+    }
+}
